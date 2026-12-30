@@ -1016,7 +1016,8 @@ async def on_callback(api: Api, cb: dict):
         sess["fmt"] = "mp3"
         sess["bitrate"] = 192
         STORE.save()
-        await api.send(chat_id, t(lang, "ring_set"))
+        # the job's own caption reports the real length, so no "30 second"
+        # claim is made up front (a 15s source cannot become a 30s ringtone)
         res = await api.send(chat_id, t(lang, "downloading"))
         await run_job(api, chat_id, sess, st, (res or {}).get("message_id"))
     elif data == "al":
