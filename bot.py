@@ -30,7 +30,8 @@ from aiohttp import web, ClientSession, FormData, ClientTimeout
 
 import converter
 from converter import (MAX_DOWNLOAD_BYTES, ConvertError, convert,
-                       describe_steps, extract_cover, probe_duration)
+                       convert_split, describe_steps, extract_cover,
+                       probe_duration)
 from store import Store
 from remote_store import UpstashState, restore
 from texts import LANG_NAMES, LANGS, t
@@ -282,6 +283,7 @@ def kb_trim(lang, sess=None):
          ((f"✓ Fade out {fo:g}s" if fo else "Fade out 2s"), "fade:out")],
         [(("✓ " if sil else "") + t(lang, "silence_off"), "sil")],
         [(t(lang, "btn_ringtone"), "ring")],
+        [(t(lang, "btn_split"), "sp")],
         [(t(lang, "btn_create"), "cr"), (t(lang, "btn_all"), "ao")],
         [(t(lang, "btn_back"), "res")],
     ])
@@ -469,6 +471,93 @@ async def fetch_source(api: Api, file_id, dest_dir, log=None):
 
 
 # ------------------------------------------------------------------ job
+async def run_split(api: Api, chat_id, sess, st):
+    """Cut the current file in two halves and send both."""
+    lang = st["lang"]
+    fmt = sess.get("fmt") or st["fmt"]
+    bit = int(sess.get("bitrate") or st["bitrate"])
+    title = (sess.get("title") or os.path.splitext(sess.get("file_name") or "")[0]
+             or "audio")
+    trim = (sess.get("trim_start"), sess.get("trim_end"))
+
+    if _chat_busy.get(chat_id) or _jobs.locked():
+        await api.send(chat_id, t(lang, "busy"))
+        return
+    await _jobs.acquire()
+    _chat_busy[chat_id] = True
+    progress_id = None
+    try:
+        res = await api.send(chat_id, t(lang, "downloading"))
+        progress_id = (res or {}).get("message_id")
+        with tempfile.TemporaryDirectory() as td:
+            src = await fetch_source(api, sess["file_id"], td)
+            ext = "ogg" if fmt == "voice" else fmt
+            a = os.path.join(td, "part1." + ext)
+            b = os.path.join(td, "part2." + ext)
+            try:
+                await api.edit(chat_id, progress_id, t(lang, "converting").format(
+                    steps="Split in 2"))
+            except Exception:
+                pass
+            loop = asyncio.get_running_loop()
+            info = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None,
+                    lambda: convert_split(
+                        src, a, b,
+                        effects=sess.get("effects") or [],
+                        speed=sess.get("speed") or 1.0,
+                        pitch_change=sess.get("pitch") or False,
+                        fmt=fmt, bitrate=bit,
+                        pitch_semitones=sess.get("pitch_semitones") or 0.0,
+                        fade_in=sess.get("fade_in") or 0.0,
+                        fade_out=sess.get("fade_out") or 0.0,
+                        remove_silence=bool(sess.get("remove_silence")))),
+                timeout=JOB_TIMEOUT)
+            for i, (path, key) in enumerate(((a, "a"), (b, "b")), 1):
+                caption = t(lang, "split_part").format(
+                    part=i, dur=dur_fmt(info[key]["duration"]),
+                    fmt=f"{fmt.upper()} {bit}k")
+                fname = f"{title} (part {i}).{ext}"
+                if fmt == "voice":
+                    sent = await api.send_audio(chat_id, path, fname, title, "",
+                                                info[key]["duration"], caption,
+                                                "voice")
+                    file_id = (sent or {}).get("voice", {}).get("file_id")
+                elif fmt == "mp3":
+                    sent = await api.send_audio(chat_id, path, fname, title, "",
+                                                info[key]["duration"], caption,
+                                                "mp3")
+                    file_id = (sent or {}).get("audio", {}).get("file_id")
+                else:
+                    sent = await api.send_document(chat_id, path, fname, caption)
+                    file_id = (sent or {}).get("document", {}).get("file_id")
+                if file_id:
+                    STORE.add_file(chat_id, {"title": f"{title} (part {i})",
+                                             "fmt": fmt, "bitrate": bit,
+                                             "dur": info[key]["duration"],
+                                             "file_id": file_id,
+                                             "kind": "voice" if fmt == "voice"
+                                             else "audio"})
+            print(f"split chat={chat_id} fmt={fmt} mid={info['mid']:.1f}"
+                  f" a={info['a']['duration']:.1f} b={info['b']['duration']:.1f}",
+                  flush=True)
+        try:
+            await api.edit(chat_id, progress_id, t(lang, "split_done"))
+        except Exception:
+            pass
+    except ConvertError as e:
+        await api.send(chat_id, t(lang, "failed").format(err=e))
+    except asyncio.TimeoutError:
+        await api.send(chat_id, t(lang, "failed").format(err="took too long"))
+    except Exception as e:                      # never leave the chat hanging
+        print("split error:", e, flush=True)
+        await api.send(chat_id, t(lang, "failed").format(err=e))
+    finally:
+        _chat_busy.pop(chat_id, None)
+        _jobs.release()
+
+
 async def run_job(api: Api, chat_id, sess, st, progress_id=None):
     """Convert the current session and send the result."""
     lang = st["lang"]
@@ -1022,6 +1111,8 @@ async def on_callback(api: Api, cb: dict):
         await show_panel(api, chat_id, sess,
                          t(lang, "trim_title").format(range=trim_range(lang, sess)),
                          kb_trim(lang, sess))
+    elif data == "sp":
+        await run_split(api, chat_id, sess, st)
     elif data == "ring":
         sess["trim_start"] = 0.0
         _dur = float(sess.get("src_dur") or 0)
