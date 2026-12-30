@@ -6,6 +6,7 @@ free-tier CPU spends its time on a single encode.
 """
 import os
 import subprocess
+import time
 
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024   # Telegram bot getFile cap (hard limit)
 MAX_SEND_BYTES = 49 * 1024 * 1024       # stay under the 50 MB send cap
@@ -25,6 +26,31 @@ OGG_BITRATE = 192
 
 class ConvertError(Exception):
     """Message is safe to show the user as-is."""
+
+
+# ---------------------------------------------------------------- running
+def _run_ffmpeg(cmd, timeout=None, cancel=None):
+    """Run ffmpeg so a job can be cancelled while it is still encoding.
+
+    Returns (returncode, stderr_text). Raises ConvertError("cancelled") when
+    the cancel flag is set, and a timeout error when it runs too long.
+    """
+    timeout = FFMPEG_TIMEOUT if timeout is None else timeout
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True)
+    started = time.time()
+    while proc.poll() is None:
+        if cancel is not None and cancel.is_set():
+            proc.kill()
+            proc.communicate()
+            raise ConvertError("cancelled")
+        if time.time() - started > timeout:
+            proc.kill()
+            proc.communicate()
+            raise ConvertError("conversion took too long (try a shorter file)")
+        time.sleep(0.15)
+    _, err = proc.communicate()
+    return proc.returncode, (err or "")
 
 
 # ---------------------------------------------------------------- probing
@@ -253,7 +279,8 @@ def extract_cover(src: str, dst: str, at: float = 0.0) -> bool:
 def convert(src: str, dst: str, effects=(), speed=1.0, pitch_change=False,
             pitch_semitones=0.0, fmt="mp3", bitrate=192, trim_start=None,
             trim_end=None, fade_in=0.0, fade_out=0.0, remove_silence=False,
-            title=None, artist=None, album=None, cover=None) -> dict:
+            title=None, artist=None, album=None, cover=None,
+            cancel=None) -> dict:
     """Encode src's audio to dst with every selected option in one pass."""
     if fmt not in FORMATS:
         raise ConvertError("unsupported format")
@@ -324,13 +351,9 @@ def convert(src: str, dst: str, effects=(), speed=1.0, pitch_change=False,
                 "-metadata:s:v", "comment=Cover (front)"]
     cmd.append(dst)
 
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=FFMPEG_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        raise ConvertError("conversion took too long (try a shorter file)")
-    if proc.returncode != 0:
-        msg = (proc.stderr or "").strip().splitlines()
+    rc, err = _run_ffmpeg(cmd, cancel=cancel)
+    if rc != 0:
+        msg = (err or "").strip().splitlines()
         detail = msg[-1][:160] if msg else "ffmpeg failed"
         raise ConvertError(f"ffmpeg could not process this file ({detail})")
     if not os.path.exists(dst) or os.path.getsize(dst) == 0:
@@ -379,13 +402,9 @@ def convert_join(sources, dst: str, **kw) -> dict:
         cmd += ["-metadata", f"artist={kw['artist']}"]
     cmd.append(dst)
 
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=FFMPEG_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        raise ConvertError("conversion took too long (try shorter files)")
-    if proc.returncode != 0:
-        msg = (proc.stderr or "").strip().splitlines()
+    rc, err = _run_ffmpeg(cmd, cancel=kw.get("cancel"))
+    if rc != 0:
+        msg = (err or "").strip().splitlines()
         detail = msg[-1][:160] if msg else "ffmpeg failed"
         raise ConvertError(f"ffmpeg could not process these files ({detail})")
     if not os.path.exists(dst) or os.path.getsize(dst) == 0:
@@ -425,13 +444,9 @@ def convert_split(src: str, dst_a: str, dst_b: str, **kw) -> dict:
     for dst, length in ((dst_a, mid), (dst_b, total - mid)):
         cmd += ["-t", f"{_len(length):.3f}", "-af", chain] + audio_args + [dst]
 
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=FFMPEG_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        raise ConvertError("conversion took too long (try a shorter file)")
-    if proc.returncode != 0:
-        msg = (proc.stderr or "").strip().splitlines()
+    rc, err = _run_ffmpeg(cmd, cancel=kw.get("cancel"))
+    if rc != 0:
+        msg = (err or "").strip().splitlines()
         detail = msg[-1][:160] if msg else "ffmpeg failed"
         raise ConvertError(f"ffmpeg could not process this file ({detail})")
     out = {"mid": mid}
