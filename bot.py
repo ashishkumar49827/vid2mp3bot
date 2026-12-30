@@ -30,7 +30,7 @@ from aiohttp import web, ClientSession, FormData, ClientTimeout
 
 import converter
 from converter import (MAX_DOWNLOAD_BYTES, ConvertError, convert,
-                       describe_steps, probe_duration)
+                       describe_steps, extract_cover, probe_duration)
 from store import Store
 from remote_store import UpstashState, restore
 from texts import LANG_NAMES, LANGS, t
@@ -519,6 +519,10 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
                 cover = os.path.join(td, "cover.jpg")
                 info = await api.get_file(sess["auto_cover_id"])
                 await api.download(info["file_path"], cover)
+            elif sess.get("cover") == "frame" and sess.get("cover_frame") is not None:
+                cover = os.path.join(td, "cover.jpg")
+                if not extract_cover(src, cover, float(sess["cover_frame"])):
+                    cover = None
             elif sess.get("cover") == "none":
                 cover = None
 
@@ -981,6 +985,11 @@ async def on_callback(api: Api, cb: dict):
                          kb_format(lang, sess))
     elif data.startswith("cm:"):
         mode = data[3:]
+        if mode == "frame":          # must come before the generic cover modes
+            sess["step"] = "cover_frame"
+            STORE.save()
+            await api.send(chat_id, t(lang, "ask_cover_frame"))
+            raise FinalAnswer()
         if mode in ("auto", "none", "mine"):
             sess["cover"] = mode
         STORE.save()
@@ -1026,10 +1035,6 @@ async def on_callback(api: Api, cb: dict):
         sess["step"] = "album"
         STORE.save()
         await api.send(chat_id, t(lang, "ask_album"))
-    elif data == "cm:frame":
-        sess["step"] = "cover_frame"
-        STORE.save()
-        await api.send(chat_id, t(lang, "ask_cover_frame"))
     elif data == "ti":
         sess["step"] = "title"
         STORE.save()
