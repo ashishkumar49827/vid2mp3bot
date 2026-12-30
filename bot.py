@@ -1,4 +1,5 @@
-"""Video to MP3 Telegram bot - coded runtime (no n8n).
+"""Video / audio to MP3 Telegram bot - with Trim, Effects, Speed, Title+cover
+and Format, all free.
 
 Webhook mode (default; for free hosts such as Render) or long-poll mode
 (--poll) for local runs. Raw Bot API over aiohttp; conversion via
@@ -12,40 +13,103 @@ Delivery semantics (explicit, no stronger claim is made):
   webhook connection closing, so Telegram's ~60s response timeout cannot
   kill a long conversion.
 - NOT durable across instance restarts: if the host kills the instance
-  after sendAudio succeeds but before Telegram's final ack is consumed,
-  one duplicate MP3 can be sent after restart. Jobs are not silently lost
-  while Telegram keeps retrying (its retry window is far longer than any
-  conversion), but a permanently down host means a permanently down bot.
-- User-visible failures (oversize, no audio, unreadable file, busy) are
-  final answers: the user is told and the update is marked done.
+  after the audio was sent but before Telegram's final ack is consumed,
+  one duplicate can be sent after restart.
+- Chat state (settings, the edit session, file history) is a JSON file on
+  local disk: it survives a process restart but not a redeploy on a host
+  with ephemeral disk.
 """
 import asyncio
-import time, os, sys, tempfile, time
+import os
+import re
+import sys
+import tempfile
+import time
+
 from aiohttp import web, ClientSession, FormData, ClientTimeout
 
-from converter import (video_to_mp3, ConvertError,
-                       MAX_DOWNLOAD_BYTES)
+import converter
+from converter import (MAX_DOWNLOAD_BYTES, ConvertError, convert,
+                       describe_steps, probe_duration)
+from store import Store
+from texts import LANG_NAMES, LANGS, t
 
-TOKEN = os.environ["BOT_TOKEN"]
+TOKEN = os.environ.get("BOT_TOKEN", "")
 API = f"https://api.telegram.org/bot{TOKEN}"
 FILE_API = f"https://api.telegram.org/file/bot{TOKEN}"
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 PORT = int(os.environ.get("PORT", "8080"))
 MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "2"))
 ACK_DEADLINE = 45          # answer Telegram within this many seconds
-JOB_TIMEOUT = 480          # hard cap for one conversion job
-DOWNLOAD_TIMEOUT = ClientTimeout(total=180)
-UPLOAD_TIMEOUT = ClientTimeout(total=180)
+JOB_TIMEOUT = 600          # hard cap for one conversion job
+DOWNLOAD_TIMEOUT = ClientTimeout(total=300)
+UPLOAD_TIMEOUT = ClientTimeout(total=300)
+DATA_DIR = os.environ.get("DATA_DIR", "/tmp/vid2mp3")
+CACHE_TTL = 2 * 3600
 
-HELP = ("Send me a video (or a video file/document) and I will reply with "
-        "its audio as an MP3. Max video size 20 MB.")
+STORE = Store()
 
 # update_id -> [state, ts]; state in {"processing", "done", "failed"}
-_seen: dict[int, list] = {}
+_seen: dict = {}
 _jobs = asyncio.Semaphore(MAX_PARALLEL)
+_chat_busy: dict = {}
 
 
-def _state(update_id: int):
+class FinalAnswer(Exception):
+    """Job concluded with a user-visible answer; mark update done."""
+
+
+# ------------------------------------------------------------------ helpers
+def dur_fmt(sec) -> str:
+    try:
+        sec = float(sec or 0)
+    except (TypeError, ValueError):
+        return "0:00"
+    m, s = divmod(int(round(sec)), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def parse_time(txt: str):
+    txt = txt.strip()
+    if not txt:
+        return None
+    try:
+        if ":" in txt:
+            v = 0.0
+            for part in txt.split(":"):
+                v = v * 60 + float(part or 0)
+            return v
+        return float(txt)
+    except ValueError:
+        return None
+
+
+def parse_trim(text: str, dur: float = 0.0):
+    """'0:30-1:45' | '30-105' | '0:30' | '-1:45' -> (start, end)."""
+    t_ = text.strip().lower().replace(" ", "")
+    m = re.fullmatch(r"(?:(?P<a>[\d:.]+))?[-–](?P<b>[\d:.]+)", t_)
+    if m:
+        start = parse_time(m.group("a")) if m.group("a") else None
+        end = parse_time(m.group("b"))
+    else:
+        if not re.fullmatch(r"[\d:.]+", t_):
+            return None
+        start, end = parse_time(t_), None
+    if start is None and end is None:
+        return None
+    if start is not None:
+        start = max(0.0, start)
+    if end is not None:
+        end = max(0.1, end)
+        if dur:
+            end = min(end, dur)
+    if start is not None and end is not None and end <= start:
+        return None
+    return (start, end)
+
+
+def state(update_id: int):
     now = time.time()
     for k, v in list(_seen.items()):
         if now - v[1] > 24 * 3600:
@@ -54,121 +118,871 @@ def _state(update_id: int):
     return entry[0] if entry else None
 
 
-def _set(update_id: int, state: str):
-    _seen[update_id] = [state, time.time()]
+def set_state(update_id: int, st: str):
+    _seen[update_id] = [st, time.time()]
 
 
-async def call(session, method, **kwargs):
-    async with session.post(f"{API}/{method}", json=kwargs) as r:
-        data = await r.json()
-    if not data.get("ok"):
-        raise RuntimeError(f"{method} failed: {data}")
-    return data["result"]
+# ------------------------------------------------------------------ telegram
+class Api:
+    """Thin Telegram client. Kept as one object so tests can swap it."""
+
+    def __init__(self, session: ClientSession = None):
+        self.session = session
+        self.calls = []          # tests inspect this
+
+    async def call(self, method, **kwargs):
+        self.calls.append((method, kwargs))
+        if self.session is None:
+            return {"message_id": 1}
+        async with self.session.post(f"{API}/{method}", json=kwargs) as r:
+            data = await r.json()
+        if not data.get("ok"):
+            raise RuntimeError(f"{method} failed: {data}")
+        return data["result"]
+
+    async def send(self, chat_id, text, kb=None, reply_to=None):
+        kw = {"chat_id": chat_id, "text": text,
+              "disable_web_page_preview": True}
+        if kb:
+            kw["reply_markup"] = {"inline_keyboard": kb}
+        if reply_to:
+            kw["reply_to_message_id"] = reply_to
+        return await self.call("sendMessage", **kw)
+
+    async def edit(self, chat_id, message_id, text, kb=None):
+        kw = {"chat_id": chat_id, "message_id": message_id, "text": text,
+              "disable_web_page_preview": True}
+        if kb:
+            kw["reply_markup"] = {"inline_keyboard": kb}
+        return await self.call("editMessageText", **kw)
+
+    async def ack(self, cb_id, text=None, alert=False):
+        kw = {"callback_query_id": cb_id}
+        if text:
+            kw["text"] = text
+            kw["show_alert"] = alert
+        return await self.call("answerCallbackQuery", **kw)
+
+    async def get_file(self, file_id):
+        return await self.call("getFile", file_id=file_id)
+
+    async def download(self, file_path, dest):
+        if self.session is None:
+            raise ConvertError("download unavailable")
+        async with self.session.get(f"{FILE_API}/{file_path}",
+                                    timeout=DOWNLOAD_TIMEOUT) as r:
+            if r.status != 200:
+                raise ConvertError("could not download the file")
+            with open(dest, "wb") as f:
+                async for chunk in r.content.iter_chunked(1 << 20):
+                    f.write(chunk)
+        return dest
+
+    async def send_audio(self, chat_id, path, filename, title, performer,
+                         duration, caption, fmt="mp3"):
+        form = FormData()
+        form.add_field("chat_id", str(chat_id))
+        with open(path, "rb") as fh:
+            payload = fh.read()
+        if fmt == "voice":
+            form.add_field("voice", payload, filename=filename,
+                           content_type="audio/ogg")
+            form.add_field("duration", str(int(duration or 0)))
+            if caption:
+                form.add_field("caption", caption)
+            return await self._post_form("sendVoice", form)
+        form.add_field("audio", payload, filename=filename,
+                       content_type="audio/mpeg" if fmt == "mp3"
+                       else "audio/mp4")
+        if title:
+            form.add_field("title", title[:64])
+        if performer:
+            form.add_field("performer", performer[:64])
+        form.add_field("duration", str(int(duration or 0)))
+        if caption:
+            form.add_field("caption", caption)
+        return await self._post_form("sendAudio", form)
+
+    async def send_document(self, chat_id, path, filename, caption):
+        form = FormData()
+        form.add_field("chat_id", str(chat_id))
+        with open(path, "rb") as fh:
+            payload = fh.read()
+        form.add_field("document", payload, filename=filename)
+        if caption:
+            form.add_field("caption", caption)
+        return await self._post_form("sendDocument", form)
+
+    async def resend_audio(self, chat_id, file_id, caption, kind="audio"):
+        if kind == "voice":
+            return await self.call("sendVoice", chat_id=chat_id, voice=file_id,
+                                   caption=caption)
+        return await self.call("sendAudio", chat_id=chat_id, audio=file_id,
+                               caption=caption)
+
+    async def _post_form(self, method, form):
+        if self.session is None:
+            self.calls.append((method, {"form": True}))
+            return {"audio": {"file_id": "test", "duration": 1, "file_size": 1}}
+        async with self.session.post(f"{API}/{method}", data=form,
+                                     timeout=UPLOAD_TIMEOUT) as r:
+            data = await r.json()
+        if not data.get("ok"):
+            raise ConvertError("Telegram rejected the upload")
+        return data["result"]
 
 
-async def reply(session, chat_id, text):
-    await call(session, "sendMessage", chat_id=chat_id, text=text)
+# ------------------------------------------------------------------ keyboards
+def kb(rows):
+    return [[{"text": txt, "callback_data": data} for txt, data in row]
+            for row in rows]
 
 
-def _extract_file(message: dict):
-    for key in ("video", "video_note"):
-        if key in message:
-            v = message[key]
-            return v["file_id"], v.get("file_size", 0), f"{key}.mp4"
-    doc = message.get("document")
-    if doc and str(doc.get("mime_type", "")).startswith("video/"):
-        return doc["file_id"], doc.get("file_size", 0), doc.get("file_name", "video")
+def kb_main(lang):
+    return kb([
+        [(t(lang, "btn_settings"), "st"), (t(lang, "btn_files"), "fls")],
+        [(t(lang, "btn_how"), "how"), (t(lang, "btn_lang"), "lang")],
+        [(t(lang, "btn_free"), "free"), (t(lang, "btn_invite"), "inv")],
+    ])
+
+
+def kb_result(lang):
+    return kb([
+        [(t(lang, "btn_trim"), "tr"), (t(lang, "btn_effects"), "ef")],
+        [(t(lang, "btn_title"), "tt"), (t(lang, "btn_format"), "fm")],
+        [(t(lang, "btn_all"), "ao"), (t(lang, "btn_create"), "cr")],
+    ])
+
+
+def kb_trim(lang):
+    return kb([
+        [(t(lang, "start_m"), "trm:s-"), (t(lang, "start_p"), "trm:s+")],
+        [(t(lang, "end_m"), "trm:e-"), (t(lang, "end_p"), "trm:e+")],
+        [(t(lang, "btn_create"), "cr"), (t(lang, "btn_all"), "ao")],
+        [(t(lang, "btn_back"), "res")],
+    ])
+
+
+def kb_effects(lang, sess):
+    eff = set(sess.get("effects") or [])
+    tick = lambda k: ("✓ " if k in eff else "") + t(lang, "eff_" + k)
+    speed = float(sess.get("speed") or 1.0)
+    sp = lambda v: ("✓ " if abs(speed - v) < 1e-6 else "") + f"x{v:g}"
+    return kb([
+        [(tick("bass"), "e:bass"), (tick("8d"), "e:8d")],
+        [(tick("slowed"), "e:slowed"), (tick("spedup"), "e:spedup")],
+        [(tick("louder"), "e:louder"), (tick("noise"), "e:noise")],
+        [(sp(0.5), "s:0.5"), (sp(0.75), "s:0.75"), (sp(1.0), "s:1")],
+        [(sp(1.25), "s:1.25"), (sp(1.5), "s:1.5"), (sp(2.0), "s:2")],
+        [(t(lang, "pitch_on") if sess.get("pitch") else
+          t(lang, "pitch_off"), "p")],
+        [(t(lang, "btn_create"), "cr"), (t(lang, "btn_all"), "ao")],
+        [(t(lang, "btn_back"), "res")],
+    ])
+
+
+def kb_title(lang, sess):
+    cover = sess.get("cover") or "auto"
+    mark = lambda m, txt: ("✓ " if cover == m else "") + t(lang, txt)
+    return kb([
+        [(t(lang, "ask_title").split(" (")[0], "ti"),
+         (t(lang, "ask_artist").split(" (")[0], "ar")],
+        [(mark("auto", "cover_auto_btn"), "cm:auto"),
+         (mark("none", "cover_none_btn"), "cm:none")],
+        [(mark("mine", "cover_mine_btn"), "cm:mine")],
+        [(t(lang, "btn_create"), "cr"), (t(lang, "btn_all"), "ao")],
+        [(t(lang, "btn_back"), "res")],
+    ])
+
+
+def kb_format(lang, sess):
+    fmt = sess.get("fmt") or "mp3"
+    bit = int(sess.get("bitrate") or 192)
+    m = lambda v, txt: ("✓ " if fmt == v else "") + txt
+    mb = lambda v: ("✓ " if bit == v else "") + str(v)
+    return kb([
+        [(m("mp3", t(lang, "fmt_mp3")), "f:mp3"), (m("m4a", t(lang, "fmt_m4a")), "f:m4a")],
+        [(m("voice", t(lang, "fmt_voice")), "f:voice")],
+        [(mb(128), "b:128"), (mb(192), "b:192"), (mb(320), "b:320")],
+        [(t(lang, "btn_create"), "cr"), (t(lang, "btn_all"), "ao")],
+        [(t(lang, "btn_back"), "res")],
+    ])
+
+
+def kb_all(lang):
+    return kb([
+        [(t(lang, "btn_trim"), "tr"), (t(lang, "btn_effects"), "ef")],
+        [(t(lang, "btn_title"), "tt"), (t(lang, "btn_format"), "fm")],
+        [(t(lang, "btn_create"), "cr")],
+        [(t(lang, "btn_reset"), "rs"), (t(lang, "btn_back"), "res")],
+    ])
+
+
+def kb_settings(lang, st):
+    return kb([
+        [(t(lang, "btn_mode_auto"), "set:mode:auto"),
+         (t(lang, "btn_mode_edit"), "set:mode:edit")],
+        [(t(lang, "btn_def_fmt").format(fmt=st["fmt"].upper()), "set:fmt")],
+        [(t(lang, "btn_def_bit").format(bitrate=st["bitrate"]), "set:bit")],
+        [(t(lang, "btn_def_artist"), "set:artist")],
+        [(t(lang, "btn_def_cover").format(cover=st.get("cover", "auto")), "set:cover")],
+        [(t(lang, "btn_lang") + f": {LANG_NAMES.get(st['lang'], 'Hinglish')}", "lang")],
+        [(t(lang, "btn_back"), "m")],
+    ])
+
+
+def kb_lang(lang):
+    return kb([[(("✓ " if lang == code else "") + LANG_NAMES[code], f"lg:{code}")
+                for code in LANGS], [(t(lang, "btn_back"), "st")]])
+
+
+def kb_files(lang, files):
+    rows = [[(f"{i+1}. {(f.get('title') or 'audio')[:34]}", f"rf:{i}")]
+            for i, f in enumerate(files[:20])]
+    rows.append([(t(lang, "btn_back"), "m")])
+    return kb(rows)
+
+
+# ------------------------------------------------------------------ panels
+def result_text(lang, sess, st):
+    fmt = (sess.get("fmt") or st["fmt"]).upper()
+    bit = sess.get("bitrate") or st["bitrate"]
+    return t(lang, "result_hint") + f"\n\n{fmt} · {bit} kbps"
+
+
+def trim_range(lang, sess):
+    s, e = sess.get("trim_start"), sess.get("trim_end")
+    if not s and not e:
+        return t(lang, "trim_none")
+    return f"{dur_fmt(s or 0)} – {dur_fmt(e) if e else '…'}"
+
+
+def effects_on(lang, sess):
+    eff = sess.get("effects") or []
+    if not eff:
+        return t(lang, "none_on")
+    names = [t(lang, "eff_" + k) for k in
+             ("bass", "8d", "slowed", "spedup", "louder", "noise") if k in eff]
+    return ", ".join(names)
+
+
+def cover_label(lang, sess):
+    c = sess.get("cover") or "auto"
+    if c == "mine":
+        return t(lang, "cover_mine")
+    if c == "none":
+        return t(lang, "cover_none")
+    return t(lang, "cover_auto")
+
+
+def panel_all(lang, sess, st):
+    return t(lang, "all_title").format(
+        name=(sess.get("file_name") or "-"),
+        trim=trim_range(lang, sess),
+        effects=effects_on(lang, sess),
+        speed=f"x{float(sess.get('speed') or 1):g}",
+        title=sess.get("title") or t(lang, "no_title"),
+        artist=sess.get("artist") or t(lang, "no_title"),
+        cover=cover_label(lang, sess),
+        fmt=(sess.get("fmt") or st["fmt"]).upper(),
+        bitrate=sess.get("bitrate") or st["bitrate"])
+
+
+async def show_panel(api: Api, chat_id, sess, text, keyboard):
+    """Keep one panel message per chat and edit it in place."""
+    mid = sess.get("msg_id")
+    if mid:
+        try:
+            await api.edit(chat_id, mid, text, keyboard)
+            return mid
+        except Exception:
+            pass
+    res = await api.send(chat_id, text, keyboard)
+    sess["msg_id"] = (res or {}).get("message_id")
+    return sess["msg_id"]
+
+
+# ------------------------------------------------------------------ file cache
+def cache_paths(file_id):
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", file_id)[:80]
+    base = os.path.join(DATA_DIR, "cache")
+    return os.path.join(base, safe + ".bin"), os.path.join(base, safe + ".json")
+
+
+def prune_cache():
+    base = os.path.join(DATA_DIR, "cache")
+    now = time.time()
+    try:
+        for name in os.listdir(base):
+            p = os.path.join(base, name)
+            if now - os.path.getmtime(p) > CACHE_TTL:
+                os.unlink(p)
+    except Exception:
+        pass
+
+
+async def fetch_source(api: Api, file_id, dest_dir, log=None):
+    """Download a Telegram file once; reuse the cached copy for re-edits."""
+    bin_path, meta_path = cache_paths(file_id)
+    if os.path.exists(bin_path) and os.path.getsize(bin_path) > 0:
+        return bin_path
+    info = await api.get_file(file_id)
+    fpath = info["file_path"]
+    os.makedirs(os.path.dirname(bin_path), exist_ok=True)
+    tmp = bin_path + ".part"
+    await api.download(fpath, tmp)
+    os.replace(tmp, bin_path)
+    return bin_path
+
+
+# ------------------------------------------------------------------ job
+async def run_job(api: Api, chat_id, sess, st, progress_id=None):
+    """Convert the current session and send the result."""
+    lang = st["lang"]
+    fmt = sess.get("fmt") or st["fmt"]
+    bit = int(sess.get("bitrate") or st["bitrate"])
+    title = (sess.get("title") or os.path.splitext(sess.get("file_name") or "")[0]
+             or "audio")
+    artist = sess.get("artist") or st.get("artist") or ""
+    trim = (sess.get("trim_start"), sess.get("trim_end"))
+
+    async def say(text):
+        nonlocal progress_id
+        try:
+            if progress_id:
+                await api.edit(chat_id, progress_id, text)
+            else:
+                res = await api.send(chat_id, text)
+                progress_id = (res or {}).get("message_id")
+        except Exception:
+            pass
+
+    if _chat_busy.get(chat_id):
+        await api.send(chat_id, t(lang, "busy"))
+        return
+    if _jobs.locked():
+        await api.send(chat_id, t(lang, "busy"))
+        return
+
+    await _jobs.acquire()
+    _chat_busy[chat_id] = True
+    t0 = time.monotonic()
+    try:
+        steps = describe_steps(sess.get("effects") or [], sess.get("speed") or 1.0,
+                               sess.get("pitch") or False, trim, fmt, bit)
+        await say(t(lang, "downloading"))
+        with tempfile.TemporaryDirectory() as td:
+            src = await fetch_source(api, sess["file_id"], td)
+            # cover art
+            cover = None
+            cid = sess.get("cover_file_id")
+            if sess.get("cover") == "mine" and cid:
+                cover = os.path.join(td, "cover.jpg")
+                info = await api.get_file(cid)
+                await api.download(info["file_path"], cover)
+            elif sess.get("cover") == "auto" and sess.get("auto_cover_id"):
+                cover = os.path.join(td, "cover.jpg")
+                info = await api.get_file(sess["auto_cover_id"])
+                await api.download(info["file_path"], cover)
+            elif sess.get("cover") == "none":
+                cover = None
+
+            ext = {"mp3": "mp3", "m4a": "m4a", "voice": "ogg"}[fmt]
+            dst = os.path.join(td, "output." + ext)
+            await say(t(lang, "converting").format(steps=steps))
+            loop = asyncio.get_running_loop()
+            info = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None,
+                    lambda: convert(src, dst,
+                                    effects=sess.get("effects") or [],
+                                    speed=sess.get("speed") or 1.0,
+                                    pitch_change=sess.get("pitch") or False,
+                                    fmt=fmt, bitrate=bit,
+                                    trim_start=trim[0], trim_end=trim[1],
+                                    title=title, artist=artist, cover=cover)),
+                timeout=JOB_TIMEOUT)
+            await say(t(lang, "uploading"))
+            fname = f"{title}.{ext}"
+            caption = t(lang, "done").format(dur=dur_fmt(info["duration"]),
+                                             fmt=f"{fmt.upper()} {bit}k")
+            if fmt == "voice":
+                sent = await api.send_audio(chat_id, dst, fname, title, artist,
+                                            info["duration"], caption, "voice")
+                file_id = (sent or {}).get("voice", {}).get("file_id")
+            elif fmt == "mp3":
+                sent = await api.send_audio(chat_id, dst, fname, title, artist,
+                                            info["duration"], caption, "mp3")
+                file_id = (sent or {}).get("audio", {}).get("file_id")
+            else:
+                sent = await api.send_document(chat_id, dst, fname, caption)
+                file_id = (sent or {}).get("document", {}).get("file_id")
+            dt = time.monotonic() - t0
+            print(f"job chat={chat_id} fmt={fmt} bit={bit} dur={info['duration']:.1f}"
+                  f" size={info['size']} effects={sess.get('effects')}"
+                  f" speed={sess.get('speed')} pitch={sess.get('pitch')}"
+                  f" trim={trim} secs={dt:.1f}", flush=True)
+        if file_id:
+            STORE.add_file(chat_id, {"title": title, "fmt": fmt, "bitrate": bit,
+                                     "dur": info["duration"], "file_id": file_id,
+                                     "kind": "voice" if fmt == "voice" else "audio"})
+        try:
+            await api.edit(chat_id, progress_id,
+                           t(lang, "done").format(dur=dur_fmt(info["duration"]),
+                                                  fmt=f"{fmt.upper()} {bit}k"))
+        except Exception:
+            pass
+        sess["msg_id"] = None
+        await show_panel(api, chat_id, sess, result_text(lang, sess, st),
+                         kb_result(lang))
+        return True
+    except ConvertError as e:
+        await say(t(lang, "failed").format(err=str(e)))
+        return False
+    finally:
+        _chat_busy[chat_id] = False
+        _jobs.release()
+        prune_cache()
+
+
+# ------------------------------------------------------------------ handlers
+def extract_file(msg: dict):
+    """(file_id, size, name, kind, duration, thumb_id) for a video or audio."""
+    for key in ("video", "video_note", "animation"):
+        if key in msg:
+            v = msg[key]
+            thumb = v.get("thumbnail") or v.get("thumb") or {}
+            return (v["file_id"], v.get("file_size", 0),
+                    v.get("file_name") or f"{key}.mp4", "video",
+                    v.get("duration", 0), thumb.get("file_id"))
+    for key in ("audio", "voice"):
+        if key in msg:
+            a = msg[key]
+            thumb = a.get("thumbnail") or a.get("thumb") or {}
+            return (a["file_id"], a.get("file_size", 0),
+                    a.get("file_name") or a.get("title") or "audio.mp3",
+                    "audio", a.get("duration", 0), thumb.get("file_id"))
+    doc = msg.get("document")
+    if doc:
+        mime = str(doc.get("mime_type", ""))
+        if mime.startswith("video/") or mime.startswith("audio/"):
+            return (doc["file_id"], doc.get("file_size", 0),
+                    doc.get("file_name") or "file", mime.split("/")[0],
+                    0, (doc.get("thumbnail") or {}).get("file_id"))
     return None
 
 
-class FinalAnswer(Exception):
-    """Job concluded with a user-visible answer; mark update done."""
+def largest_photo(msg: dict):
+    photos = msg.get("photo") or []
+    if not photos:
+        return None
+    return photos[-1].get("file_id")
 
 
-async def process(session, update: dict):
-    """Full job for one update. Raises FinalAnswer when the user was given
-    a conclusive reply (success or explained failure). Any other exception
-    means the job did not conclude and may be retried."""
-    msg = update.get("message") or update.get("channel_post") or {}
+async def on_start(api, chat_id, st, msg=None):
+    name = ((msg or {}).get("from") or {}).get("first_name") or "boss"
+    await api.send(chat_id, t(st["lang"], "start").format(name=name),
+                   kb_main(st["lang"]))
+
+
+async def on_settings(api, chat_id, st):
+    lang = st["lang"]
+    text = t(lang, "settings_title").format(
+        mode=t(lang, "mode_auto" if st["mode"] == "auto" else "mode_edit"),
+        fmt=st["fmt"].upper(), bitrate=st["bitrate"],
+        artist=st.get("artist") or t(lang, "no_title"),
+        cover=st.get("cover", "auto"), lang=LANG_NAMES.get(lang, "Hinglish"))
+    await api.send(chat_id, text, kb_settings(lang, st))
+
+
+async def on_files(api, chat_id, st):
+    lang = st["lang"]
+    files = STORE.files(chat_id)
+    if not files:
+        await api.send(chat_id, t(lang, "files_empty"), kb_main(lang))
+        return
+    lines = [t(lang, "files_title")]
+    for i, f in enumerate(files[:20]):
+        when = time.strftime("%d %b", time.localtime(f.get("ts", 0)))
+        lines.append(t(lang, "files_line").format(
+            i=i + 1, name=(f.get("title") or "audio")[:30],
+            dur=dur_fmt(f.get("dur")), fmt=(f.get("fmt") or "mp3").upper(),
+            bitrate=f.get("bitrate", ""), when=when))
+    await api.send(chat_id, "\n".join(lines), kb_files(lang, files))
+
+
+async def on_message(api: Api, msg: dict):
     chat_id = (msg.get("chat") or {}).get("id")
     if not chat_id:
         raise FinalAnswer()
-    if any(msg.get("text", "").startswith(c) for c in ("/start", "/help")):
-        await reply(session, chat_id, HELP)
+    c = STORE.chat(chat_id)
+    st = c["settings"]
+    sess = c["session"]
+    lang = st["lang"]
+    text = (msg.get("text") or "").strip()
+    step = sess.get("step")
+
+    # ---- commands
+    if text.startswith("/start") or text.startswith("/help"):
+        sess["step"] = None
+        STORE.save()
+        await on_start(api, chat_id, st, msg)
         raise FinalAnswer()
-    found = _extract_file(msg)
-    if not found:
-        await reply(session, chat_id,
-                    "Please send a video file (max 20 MB). " + HELP)
+    if text.startswith("/settings"):
+        await on_settings(api, chat_id, st)
         raise FinalAnswer()
-    file_id, fsize, fname = found
-    print(f"update {update.get('update_id', -1)}: incoming video "
-          f"name={fname} size={fsize}", flush=True)
-    if fsize and fsize > MAX_DOWNLOAD_BYTES:
-        await reply(session, chat_id,
-                    "Sorry, this video is over 20 MB. Telegram bots cannot "
-                    "download files larger than 20 MB, so I cannot convert it.")
+    if text.startswith("/files"):
+        await on_files(api, chat_id, st)
         raise FinalAnswer()
-    await reply(session, chat_id, "Converting to MP3, one moment...")
-    if _jobs.locked():  # no queue: at most MAX_PARALLEL jobs, excess rejected
-        await reply(session, chat_id,
-                    "I am busy with another conversion right now. "
-                    "Please try again in a minute.")
+    if text.startswith("/lang"):
+        await api.send(chat_id, t(lang, "lang_title"), kb_lang(lang))
         raise FinalAnswer()
-    await _jobs.acquire()
-    t0 = time.monotonic()
-    uid = update.get("update_id", -1)
-    try:
-        finfo = await call(session, "getFile", file_id=file_id)
-        fpath = finfo["file_path"]
-        with tempfile.TemporaryDirectory() as td:
-            src = os.path.join(td, "input")
-            dst = os.path.join(td, "output.mp3")
-            async with session.get(f"{FILE_API}/{fpath}",
-                                   timeout=DOWNLOAD_TIMEOUT) as r:
-                if r.status != 200:
-                    raise ConvertError("could not download the video")
-                with open(src, "wb") as f:
-                    async for chunk in r.content.iter_chunked(1 << 20):
-                        f.write(chunk)
-            t1 = time.monotonic()
-            loop = asyncio.get_running_loop()
-            await asyncio.wait_for(
-                loop.run_in_executor(None, video_to_mp3, src, dst),
-                timeout=JOB_TIMEOUT)
-            t2 = time.monotonic()
-            title = os.path.splitext(os.path.basename(fname))[0] or "audio"
-            form = FormData()
-            form.add_field("chat_id", str(chat_id))
-            form.add_field("title", title)
-            form.add_field("caption", "Here is your MP3.")
-            with open(dst, "rb") as f:
-                form.add_field("audio", f.read(),
-                               filename=title + ".mp3",
-                               content_type="audio/mpeg")
-            async with session.post(f"{API}/sendAudio", data=form,
-                                    timeout=UPLOAD_TIMEOUT) as r:
-                data = await r.json()
-            if not data.get("ok"):
-                raise ConvertError("Telegram rejected the MP3 upload")
-            t3 = time.monotonic()
-            print(f"update {uid}: timing download={t1-t0:.1f}s "
-                  f"ffmpeg={t2-t1:.1f}s upload={t3-t2:.1f}s "
-                  f"total={t3-t0:.1f}s", flush=True)
-            a = (data.get("result") or {}).get("audio") or {}
-            print(f"update {update.get('update_id', -1)}: sent MP3 "
-                  f"file_id={a.get('file_id')} duration={a.get('duration')}s "
-                  f"size={a.get('file_size')} mime={a.get('mime_type')}",
-                  flush=True)
-    except ConvertError as e:
-        await reply(session, chat_id, f"Sorry, conversion failed: {e}")
+
+    # ---- photo: cover art
+    if msg.get("photo"):
+        fid = largest_photo(msg)
+        if step == "cover":
+            sess["cover"] = "mine"
+            sess["cover_file_id"] = fid
+            sess["step"] = None
+            STORE.save()
+            await show_panel(api, chat_id, sess,
+                             t(lang, "title_title").format(
+                                 title=sess.get("title") or t(lang, "no_title"),
+                                 artist=sess.get("artist") or t(lang, "no_title"),
+                                 cover=cover_label(lang, sess)),
+                             kb_title(lang, sess))
+        else:
+            await api.send(chat_id, t(lang, "send_file"))
         raise FinalAnswer()
-    finally:
-        _jobs.release()
-    raise FinalAnswer()  # MP3 sent successfully
+
+    # ---- a new video / audio file
+    found = extract_file(msg)
+    if found:
+        file_id, fsize, fname, kind, dur, thumb = found
+        if fsize and fsize > MAX_DOWNLOAD_BYTES:
+            await api.send(chat_id, t(lang, "too_big"))
+            raise FinalAnswer()
+        # fresh session for the new file, keeping the chat's defaults
+        sess.clear()
+        sess.update({
+            "file_id": file_id, "file_name": fname, "file_size": fsize,
+            "src_dur": dur or 0, "trim_start": None, "trim_end": None,
+            "effects": [], "speed": 1.0, "pitch": False,
+            "fmt": st["fmt"], "bitrate": st["bitrate"],
+            "title": os.path.splitext(os.path.basename(fname or ""))[0] or None,
+            "artist": st.get("artist") or None,
+            "cover": st.get("cover") or "auto", "cover_file_id": None,
+            "auto_cover_id": thumb, "step": None, "msg_id": None,
+            "updated": time.time(),
+        })
+        STORE.save()
+        if st["mode"] == "edit":
+            await show_panel(api, chat_id, sess, panel_all(lang, sess, st),
+                             kb_all(lang))
+        else:
+            res = await api.send(chat_id, t(lang, "downloading"))
+            pid = (res or {}).get("message_id")
+            ok = await run_job(api, chat_id, sess, st, pid)
+            if not ok:
+                raise FinalAnswer()
+        raise FinalAnswer()
+
+    # ---- text input steps
+    if text:
+        if step == "trim":
+            parsed = parse_trim(text, sess.get("src_dur") or 0)
+            if not parsed:
+                await api.send(chat_id, t(lang, "trim_bad"))
+                raise FinalAnswer()
+            sess["trim_start"], sess["trim_end"] = parsed
+            sess["step"] = None
+            STORE.save()
+            await show_panel(api, chat_id, sess,
+                             t(lang, "trim_title").format(
+                                 range=trim_range(lang, sess)),
+                             kb_trim(lang))
+            raise FinalAnswer()
+        if step in ("title", "artist"):
+            if text.lower() in ("skip", "-", "no"):
+                value = None
+            else:
+                value = text[:64]
+            sess["title" if step == "title" else "artist"] = value
+            sess["step"] = None
+            STORE.save()
+            await show_panel(api, chat_id, sess,
+                             t(lang, "title_title").format(
+                                 title=sess.get("title") or t(lang, "no_title"),
+                                 artist=sess.get("artist") or t(lang, "no_title"),
+                                 cover=cover_label(lang, sess)),
+                             kb_title(lang, sess))
+            raise FinalAnswer()
+        if step == "def_artist":
+            st["artist"] = "" if text.lower() in ("skip", "-") else text[:64]
+            sess["step"] = None
+            STORE.save()
+            await on_settings(api, chat_id, st)
+            raise FinalAnswer()
+        if step == "cover":
+            sess["step"] = None
+            STORE.save()
+            await api.send(chat_id, t(lang, "ask_cover"))
+            raise FinalAnswer()
+        await api.send(chat_id, t(lang, "unknown"))
+        raise FinalAnswer()
+
+    await api.send(chat_id, t(lang, "send_file"))
+    raise FinalAnswer()
 
 
-# ---------- webhook mode ----------
+async def on_callback(api: Api, cb: dict):
+    data = cb.get("data") or ""
+    msg = cb.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    mid = msg.get("message_id")
+    if not chat_id:
+        await api.ack(cb.get("id"))
+        raise FinalAnswer()
+    c = STORE.chat(chat_id)
+    st = c["settings"]
+    sess = c["session"]
+    lang = st["lang"]
+    sess["msg_id"] = mid
+    await api.ack(cb.get("id"))
+
+    if data == "m":
+        sess["step"] = None
+        STORE.save()
+        await on_start(api, chat_id, st, {"from": cb.get("from") or {}})
+        raise FinalAnswer()
+    if data == "st":
+        await on_settings(api, chat_id, st)
+        raise FinalAnswer()
+    if data == "fls":
+        await on_files(api, chat_id, st)
+        raise FinalAnswer()
+    if data == "how":
+        await api.send(chat_id, t(lang, "how_text"), kb_main(lang))
+        raise FinalAnswer()
+    if data == "free":
+        await api.send(chat_id, t(lang, "free_text"), kb_main(lang))
+        raise FinalAnswer()
+    if data == "inv":
+        await api.send(chat_id, t(lang, "invite_text"), kb_main(lang))
+        raise FinalAnswer()
+    if data == "lang":
+        await show_panel(api, chat_id, sess, t(lang, "lang_title"), kb_lang(lang))
+        raise FinalAnswer()
+    if data.startswith("lg:"):
+        code = data[3:]
+        if code in LANGS:
+            st["lang"] = code
+            lang = code
+            STORE.save()
+            await api.send(chat_id, t(lang, "lang_set").format(
+                lang=LANG_NAMES[code]), kb_main(lang))
+        raise FinalAnswer()
+    if data.startswith("rf:"):
+        try:
+            idx = int(data[3:])
+            files = STORE.files(chat_id)
+            entry = files[idx]
+        except (ValueError, IndexError):
+            await api.send(chat_id, t(lang, "not_found"))
+            raise FinalAnswer()
+        await api.resend_audio(chat_id, entry["file_id"],
+                               t(lang, "sent_again"),
+                               entry.get("kind", "audio"))
+        raise FinalAnswer()
+
+    # everything below needs a live session with a source file
+    if not sess.get("file_id"):
+        await api.send(chat_id, t(lang, "send_file"), kb_main(lang))
+        raise FinalAnswer()
+
+    if data == "res":
+        sess["step"] = None
+        STORE.save()
+        await show_panel(api, chat_id, sess, result_text(lang, sess, st),
+                         kb_result(lang))
+    elif data == "tr":
+        sess["step"] = "trim"
+        STORE.save()
+        await show_panel(api, chat_id, sess,
+                         t(lang, "trim_title").format(range=trim_range(lang, sess)),
+                         kb_trim(lang))
+    elif data == "ef":
+        sess["step"] = None
+        STORE.save()
+        await show_panel(api, chat_id, sess,
+                         t(lang, "effects_title").format(on=effects_on(lang, sess)),
+                         kb_effects(lang, sess))
+    elif data == "tt":
+        sess["step"] = None
+        STORE.save()
+        await show_panel(api, chat_id, sess,
+                         t(lang, "title_title").format(
+                             title=sess.get("title") or t(lang, "no_title"),
+                             artist=sess.get("artist") or t(lang, "no_title"),
+                             cover=cover_label(lang, sess)),
+                         kb_title(lang, sess))
+    elif data == "fm":
+        sess["step"] = None
+        STORE.save()
+        await show_panel(api, chat_id, sess,
+                         t(lang, "format_title").format(
+                             fmt=(sess.get("fmt") or st["fmt"]).upper(),
+                             bitrate=sess.get("bitrate") or st["bitrate"]),
+                         kb_format(lang, sess))
+    elif data == "ao":
+        sess["step"] = None
+        STORE.save()
+        await show_panel(api, chat_id, sess, panel_all(lang, sess, st),
+                         kb_all(lang))
+    elif data == "rs":
+        sess["trim_start"] = sess["trim_end"] = None
+        sess["cover_file_id"] = None
+        sess["speed"] = 1.0
+        sess["pitch"] = False
+        sess["effects"] = []
+        sess["fmt"] = st["fmt"]
+        sess["bitrate"] = st["bitrate"]
+        sess["cover"] = st.get("cover") or "auto"
+        STORE.save()
+        await show_panel(api, chat_id, sess, panel_all(lang, sess, st),
+                         kb_all(lang))
+    elif data.startswith("e:"):
+        key = data[2:]
+        eff = list(sess.get("effects") or [])
+        if key in eff:
+            eff.remove(key)
+        elif key in converter.EFFECTS:
+            eff.append(key)
+        sess["effects"] = eff
+        STORE.save()
+        await show_panel(api, chat_id, sess,
+                         t(lang, "effects_title").format(on=effects_on(lang, sess)),
+                         kb_effects(lang, sess))
+    elif data.startswith("s:"):
+        try:
+            sess["speed"] = float(data[2:])
+        except ValueError:
+            pass
+        STORE.save()
+        await show_panel(api, chat_id, sess,
+                         t(lang, "effects_title").format(on=effects_on(lang, sess)),
+                         kb_effects(lang, sess))
+    elif data == "p":
+        sess["pitch"] = not sess.get("pitch")
+        STORE.save()
+        await show_panel(api, chat_id, sess,
+                         t(lang, "effects_title").format(on=effects_on(lang, sess)),
+                         kb_effects(lang, sess))
+    elif data.startswith("f:"):
+        fmt = data[2:]
+        if fmt in converter.FORMATS:
+            sess["fmt"] = fmt
+        STORE.save()
+        await show_panel(api, chat_id, sess,
+                         t(lang, "format_title").format(
+                             fmt=(sess.get("fmt") or st["fmt"]).upper(),
+                             bitrate=sess.get("bitrate") or st["bitrate"]),
+                         kb_format(lang, sess))
+    elif data.startswith("b:"):
+        try:
+            bit = int(data[2:])
+            if bit in converter.BITRATES:
+                sess["bitrate"] = bit
+        except ValueError:
+            pass
+        STORE.save()
+        await show_panel(api, chat_id, sess,
+                         t(lang, "format_title").format(
+                             fmt=(sess.get("fmt") or st["fmt"]).upper(),
+                             bitrate=sess.get("bitrate") or st["bitrate"]),
+                         kb_format(lang, sess))
+    elif data.startswith("cm:"):
+        mode = data[3:]
+        if mode in ("auto", "none", "mine"):
+            sess["cover"] = mode
+        STORE.save()
+        if mode == "mine":
+            sess["step"] = "cover"
+            STORE.save()
+            await api.send(chat_id, t(lang, "ask_cover"))
+            raise FinalAnswer()
+        await show_panel(api, chat_id, sess,
+                         t(lang, "title_title").format(
+                             title=sess.get("title") or t(lang, "no_title"),
+                             artist=sess.get("artist") or t(lang, "no_title"),
+                             cover=cover_label(lang, sess)),
+                         kb_title(lang, sess))
+    elif data == "ti":
+        sess["step"] = "title"
+        STORE.save()
+        await api.send(chat_id, t(lang, "ask_title"))
+    elif data == "ar":
+        sess["step"] = "artist"
+        STORE.save()
+        await api.send(chat_id, t(lang, "ask_artist"))
+    elif data.startswith("trm:"):
+        which, sign = data[4], data[5]
+        key = "trim_start" if which == "s" else "trim_end"
+        cur = sess.get(key) or 0.0
+        new = max(0.0, cur + (1 if sign == "+" else -1))
+        sess[key] = new
+        STORE.save()
+        await show_panel(api, chat_id, sess,
+                         t(lang, "trim_title").format(range=trim_range(lang, sess)),
+                         kb_trim(lang))
+    elif data == "cr":
+        res = await api.send(chat_id, t(lang, "downloading"))
+        pid = (res or {}).get("message_id")
+        await run_job(api, chat_id, sess, st, pid)
+    elif data.startswith("set:"):
+        parts = data.split(":")
+        what = parts[1]
+        if what == "mode" and len(parts) > 2:
+            st["mode"] = parts[2]
+        elif what == "fmt":
+            order = list(converter.FORMATS)
+            st["fmt"] = order[(order.index(st["fmt"]) + 1) % len(order)]
+        elif what == "bit":
+            order = list(converter.BITRATES)
+            st["bitrate"] = order[(order.index(st["bitrate"]) + 1) % len(order)]
+        elif what == "artist":
+            sess["step"] = "def_artist"
+            STORE.save()
+            await api.send(chat_id, t(lang, "ask_def_artist"))
+            raise FinalAnswer()
+        elif what == "cover":
+            st["cover"] = "none" if st.get("cover", "auto") == "auto" else "auto"
+        STORE.save()
+        await on_settings(api, chat_id, st)
+    else:
+        await api.send(chat_id, t(lang, "unknown"))
+    raise FinalAnswer()
+
+
+async def process(api: Api, update: dict):
+    if "callback_query" in update:
+        await on_callback(api, update["callback_query"])
+        raise FinalAnswer()
+    msg = update.get("message") or update.get("channel_post") or {}
+    await on_message(api, msg)
+    raise FinalAnswer()
+
+
+def _update_chat_id(update: dict):
+    if "callback_query" in update:
+        return (((update["callback_query"] or {}).get("message") or {})
+                .get("chat") or {}).get("id")
+    msg = update.get("message") or update.get("channel_post") or {}
+    return (msg.get("chat") or {}).get("id")
+
+
+# ------------------------------------------------------------------ webhook
 async def webhook(request: web.Request):
     if WEBHOOK_SECRET:
         if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
@@ -180,28 +994,28 @@ async def webhook(request: web.Request):
     except Exception:
         return web.json_response({"ok": True})
     uid = update.get("update_id", -1)
-    state = _state(uid)
-    if state == "done":
+    ust = state(uid)
+    if ust == "done":
         return web.json_response({"ok": True})
-    if state == "processing":
-        return web.Response(status=503)  # still working; Telegram retries
-    _set(uid, "processing")
-    session = request.app["session"]
+    if ust == "processing":
+        return web.Response(status=503)   # still working; Telegram retries
+    set_state(uid, "processing")
+    api = Api(request.app["session"])
 
     async def run():
         try:
-            await process(session, update)
+            await process(api, update)
         except FinalAnswer:
-            _set(uid, "done")
+            set_state(uid, "done")
         except Exception as e:
             print(f"update {uid} error: {e}", file=sys.stderr, flush=True)
-            _set(uid, "failed")
+            set_state(uid, "failed")
             try:
-                chat_id = ((update.get("message") or {}).get("chat") or {}).get("id")
+                chat_id = _update_chat_id(update)
                 if chat_id:
-                    await reply(session, chat_id,
-                                "Sorry, something went wrong while converting. "
-                                "Please try again.")
+                    lang = STORE.settings(chat_id)["lang"]
+                    await api.send(chat_id, t(lang, "failed").format(
+                        err="internal error"))
             except Exception:
                 pass
 
@@ -209,17 +1023,23 @@ async def webhook(request: web.Request):
     try:
         await asyncio.wait_for(asyncio.shield(task), timeout=ACK_DEADLINE)
     except asyncio.TimeoutError:
-        if _state(uid) == "processing":
-            return web.Response(status=503)  # long job; Telegram will retry
+        if state(uid) == "processing":
+            return web.Response(status=503)
     except asyncio.CancelledError:
         pass
-    if _state(uid) == "failed":
-        return web.Response(status=500)  # let Telegram retry -> re-run
+    if state(uid) == "failed":
+        return web.Response(status=500)
     return web.json_response({"ok": True})
 
 
 async def health(request):
     return web.json_response({"ok": True})
+
+
+async def version(request):
+    import subprocess
+    v = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True)
+    return web.json_response({"ffmpeg": (v.stdout or "").splitlines()[:1]})
 
 
 async def on_startup(app):
@@ -230,9 +1050,10 @@ async def on_cleanup(app):
     await app["session"].close()
 
 
-# ---------- long-poll mode (local testing) ----------
+# ------------------------------------------------------------------ polling
 async def poll_loop():
     async with ClientSession() as session:
+        api = Api(session)
         offset = 0
         print("polling...", flush=True)
         while True:
@@ -244,16 +1065,16 @@ async def poll_loop():
                 for upd in data.get("result", []):
                     offset = upd["update_id"] + 1
                     uid = upd.get("update_id", -1)
-                    if _state(uid) is None:
-                        _set(uid, "processing")
+                    if state(uid) is None:
+                        set_state(uid, "processing")
                         try:
-                            await process(session, upd)
+                            await process(api, upd)
                         except FinalAnswer:
-                            _set(uid, "done")
+                            set_state(uid, "done")
                         except Exception as e:
                             print(f"update {uid} error: {e}",
                                   file=sys.stderr, flush=True)
-                            _set(uid, "failed")
+                            set_state(uid, "failed")
             except Exception as e:
                 print("poll error:", e, file=sys.stderr, flush=True)
                 await asyncio.sleep(3)
@@ -267,5 +1088,6 @@ if __name__ == "__main__":
         app.on_startup.append(on_startup)
         app.on_cleanup.append(on_cleanup)
         app.router.add_get("/health", health)
+        app.router.add_get("/version", version)
         app.router.add_post(f"/webhook/{{secret}}", webhook)
         web.run_app(app, host="0.0.0.0", port=PORT)
