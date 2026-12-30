@@ -162,11 +162,13 @@ class Api:
             kw["reply_to_message_id"] = reply_to
         return await self.call("sendMessage", **kw)
 
-    async def edit(self, chat_id, message_id, text, kb=None):
+    async def edit(self, chat_id, message_id, text, kb=None, clear_kb=False):
         kw = {"chat_id": chat_id, "message_id": message_id, "text": text,
               "disable_web_page_preview": True}
         if kb:
             kw["reply_markup"] = {"inline_keyboard": kb}
+        elif clear_kb:
+            kw["reply_markup"] = {"inline_keyboard": []}
         return await self.call("editMessageText", **kw)
 
     async def ack(self, cb_id, text=None, alert=False):
@@ -743,12 +745,14 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
 
             ext = "ogg" if fmt == "voice" else fmt      # every FORMATS entry maps to its own ext
             dst = os.path.join(td, "output." + ext)
-            await say(t(lang, "converting").format(steps=steps))
+            conv_text = t(lang, "converting").format(steps=steps)
+            cancel_kb = [[(t(lang, "btn_cancel"), "cx")]]
             try:
                 if progress_id:
-                    await api.edit(chat_id, progress_id,
-                                   t(lang, "converting").format(steps=steps),
-                                   [[(t(lang, "btn_cancel"), "cx")]])
+                    await api.edit(chat_id, progress_id, conv_text, cancel_kb)
+                else:
+                    res = await api.send(chat_id, conv_text, cancel_kb)
+                    progress_id = (res or {}).get("message_id")
             except Exception:
                 pass
             t_cv0 = time.monotonic()
@@ -771,7 +775,14 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
                                     cancel=_cancel.get(chat_id))),
                 timeout=JOB_TIMEOUT)
             t_cv = time.monotonic() - t_cv0
-            await say(t(lang, "uploading"))
+            try:
+                if progress_id:
+                    await api.edit(chat_id, progress_id, t(lang, "uploading"),
+                                   clear_kb=True)
+                else:
+                    await say(t(lang, "uploading"))
+            except Exception:
+                pass
             t_up0 = time.monotonic()
             fname = f"{title}.{ext}"
             caption = t(lang, "done").format(dur=dur_fmt(info["duration"]),
