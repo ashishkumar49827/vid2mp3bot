@@ -32,6 +32,7 @@ import converter
 from converter import (MAX_DOWNLOAD_BYTES, ConvertError, convert,
                        describe_steps, probe_duration)
 from store import Store
+from remote_store import UpstashState, restore
 from texts import LANG_NAMES, LANGS, t
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -48,7 +49,14 @@ DATA_DIR = os.environ.get("DATA_DIR", "/tmp/vid2mp3")
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 CACHE_TTL = 2 * 3600
 
-STORE = Store()
+REMOTE = UpstashState()
+
+
+def _mark_dirty():
+    REMOTE.dirty = True
+
+
+STORE = Store(on_change=_mark_dirty)
 
 # update_id -> [state, ts]; state in {"processing", "done", "failed"}
 _seen: dict = {}
@@ -1161,10 +1169,22 @@ async def register_webhook(session):
 
 async def on_startup(app):
     app["session"] = ClientSession()
+    if REMOTE.enabled:
+        data = await REMOTE.pull()
+        if data and restore(STORE, data):
+            print("state restored from upstash", flush=True)
+        STORE.save()          # mark dirty so the snapshot goes up
+        app["remote_task"] = asyncio.create_task(REMOTE.sync_loop(STORE))
     await register_webhook(app["session"])
 
 
 async def on_cleanup(app):
+    t = app.get("remote_task")
+    if t:
+        t.cancel()
+    if REMOTE.enabled and REMOTE.dirty:
+        await REMOTE.push(STORE.data)
+    await REMOTE.close()
     await app["session"].close()
 
 
