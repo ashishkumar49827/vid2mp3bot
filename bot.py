@@ -45,6 +45,7 @@ JOB_TIMEOUT = 600          # hard cap for one conversion job
 DOWNLOAD_TIMEOUT = ClientTimeout(total=300)
 UPLOAD_TIMEOUT = ClientTimeout(total=300)
 DATA_DIR = os.environ.get("DATA_DIR", "/tmp/vid2mp3")
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 CACHE_TTL = 2 * 3600
 
 STORE = Store()
@@ -250,14 +251,23 @@ def kb_result(lang):
     return kb([
         [(t(lang, "btn_trim"), "tr"), (t(lang, "btn_effects"), "ef")],
         [(t(lang, "btn_title"), "tt"), (t(lang, "btn_format"), "fm")],
-        [(t(lang, "btn_all"), "ao"), (t(lang, "btn_create"), "cr")],
+        [(t(lang, "btn_ringtone"), "ring"), (t(lang, "btn_all"), "ao")],
+        [(t(lang, "btn_create"), "cr")],
     ])
 
 
-def kb_trim(lang):
+def kb_trim(lang, sess=None):
+    sess = sess or {}
+    fi = float(sess.get("fade_in") or 0)
+    fo = float(sess.get("fade_out") or 0)
+    sil = bool(sess.get("remove_silence"))
     return kb([
         [(t(lang, "start_m"), "trm:s-"), (t(lang, "start_p"), "trm:s+")],
         [(t(lang, "end_m"), "trm:e-"), (t(lang, "end_p"), "trm:e+")],
+        [((f"✓ Fade in {fi:g}s" if fi else "Fade in 1s"), "fade:in"),
+         ((f"✓ Fade out {fo:g}s" if fo else "Fade out 2s"), "fade:out")],
+        [(("✓ " if sil else "") + t(lang, "silence_off"), "sil")],
+        [(t(lang, "btn_ringtone"), "ring")],
         [(t(lang, "btn_create"), "cr"), (t(lang, "btn_all"), "ao")],
         [(t(lang, "btn_back"), "res")],
     ])
@@ -271,7 +281,10 @@ def kb_effects(lang, sess):
     return kb([
         [(tick("bass"), "e:bass"), (tick("8d"), "e:8d")],
         [(tick("slowed"), "e:slowed"), (tick("spedup"), "e:spedup")],
-        [(tick("louder"), "e:louder"), (tick("noise"), "e:noise")],
+        [(tick("nightcore"), "e:nightcore"), (tick("lofi"), "e:lofi")],
+        [(tick("echo"), "e:echo"), (tick("vocal"), "e:vocal")],
+        [(tick("karaoke"), "e:karaoke"), (tick("louder"), "e:louder")],
+        [(tick("noise"), "e:noise")],
         [(sp(0.5), "s:0.5"), (sp(0.75), "s:0.75"), (sp(1.0), "s:1")],
         [(sp(1.25), "s:1.25"), (sp(1.5), "s:1.5"), (sp(2.0), "s:2")],
         [(t(lang, "pitch_on") if sess.get("pitch") else
@@ -287,9 +300,11 @@ def kb_title(lang, sess):
     return kb([
         [(t(lang, "ask_title").split(" (")[0], "ti"),
          (t(lang, "ask_artist").split(" (")[0], "ar")],
+        [(t(lang, "ask_album").split(" (")[0], "al")],
         [(mark("auto", "cover_auto_btn"), "cm:auto"),
          (mark("none", "cover_none_btn"), "cm:none")],
         [(mark("mine", "cover_mine_btn"), "cm:mine")],
+        [(mark("frame", "cover_frame_btn"), "cm:frame")],
         [(t(lang, "btn_create"), "cr"), (t(lang, "btn_all"), "ao")],
         [(t(lang, "btn_back"), "res")],
     ])
@@ -302,6 +317,7 @@ def kb_format(lang, sess):
     mb = lambda v: ("✓ " if bit == v else "") + str(v)
     return kb([
         [(m("mp3", t(lang, "fmt_mp3")), "f:mp3"), (m("m4a", t(lang, "fmt_m4a")), "f:m4a")],
+        [(m("ogg", "OGG"), "f:ogg"), (m("wav", "WAV"), "f:wav")],
         [(m("voice", t(lang, "fmt_voice")), "f:voice")],
         [(mb(128), "b:128"), (mb(192), "b:192"), (mb(320), "b:320")],
         [(t(lang, "btn_create"), "cr"), (t(lang, "btn_all"), "ao")],
@@ -372,6 +388,9 @@ def cover_label(lang, sess):
         return t(lang, "cover_mine")
     if c == "none":
         return t(lang, "cover_none")
+    if c == "frame":
+        sec = sess.get("cover_frame")
+        return t(lang, "cover_frame").format(sec=("?" if sec is None else f"{float(sec):g}"))
     return t(lang, "cover_auto")
 
 
@@ -500,7 +519,12 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
                                     pitch_change=sess.get("pitch") or False,
                                     fmt=fmt, bitrate=bit,
                                     trim_start=trim[0], trim_end=trim[1],
-                                    title=title, artist=artist, cover=cover)),
+                                    pitch_semitones=sess.get("pitch_semitones") or 0.0,
+                                    fade_in=sess.get("fade_in") or 0.0,
+                                    fade_out=sess.get("fade_out") or 0.0,
+                                    remove_silence=bool(sess.get("remove_silence")),
+                                    title=title, artist=artist,
+                                    album=sess.get("album"), cover=cover)),
                 timeout=JOB_TIMEOUT)
             await say(t(lang, "uploading"))
             fname = f"{title}.{ext}"
@@ -669,6 +693,8 @@ async def on_message(api: Api, msg: dict):
             "file_id": file_id, "file_name": fname, "file_size": fsize,
             "src_dur": dur or 0, "trim_start": None, "trim_end": None,
             "effects": [], "speed": 1.0, "pitch": False,
+            "pitch_semitones": 0.0, "fade_in": 0.0, "fade_out": 0.0,
+            "remove_silence": False, "album": None, "cover_frame": None,
             "fmt": st["fmt"], "bitrate": st["bitrate"],
             "title": os.path.splitext(os.path.basename(fname or ""))[0] or None,
             "artist": st.get("artist") or None,
@@ -701,7 +727,37 @@ async def on_message(api: Api, msg: dict):
             await show_panel(api, chat_id, sess,
                              t(lang, "trim_title").format(
                                  range=trim_range(lang, sess)),
-                             kb_trim(lang))
+                             kb_trim(lang, sess))
+            raise FinalAnswer()
+        if step == "album":
+            sess["album"] = None if text.lower() in ("skip", "-", "no") else text[:64]
+            sess["step"] = None
+            STORE.save()
+            await show_panel(api, chat_id, sess,
+                             t(lang, "title_title").format(
+                                 title=sess.get("title") or t(lang, "no_title"),
+                                 artist=sess.get("artist") or t(lang, "no_title"),
+                                 cover=cover_label(lang, sess)),
+                             kb_title(lang, sess))
+            raise FinalAnswer()
+        if step == "cover_frame":
+            try:
+                sec = float(text.replace(":", ".").strip())
+            except ValueError:
+                sec = None
+            if sec is None or sec < 0:
+                await api.send(chat_id, t(lang, "frame_bad"))
+                raise FinalAnswer()
+            sess["cover"] = "frame"
+            sess["cover_frame"] = sec
+            sess["step"] = None
+            STORE.save()
+            await show_panel(api, chat_id, sess,
+                             t(lang, "title_title").format(
+                                 title=sess.get("title") or t(lang, "no_title"),
+                                 artist=sess.get("artist") or t(lang, "no_title"),
+                                 cover=cover_label(lang, sess)),
+                             kb_title(lang, sess))
             raise FinalAnswer()
         if step in ("title", "artist"):
             if text.lower() in ("skip", "-", "no"):
@@ -811,7 +867,7 @@ async def on_callback(api: Api, cb: dict):
         STORE.save()
         await show_panel(api, chat_id, sess,
                          t(lang, "trim_title").format(range=trim_range(lang, sess)),
-                         kb_trim(lang))
+                         kb_trim(lang, sess))
     elif data == "ef":
         sess["step"] = None
         STORE.save()
@@ -918,6 +974,38 @@ async def on_callback(api: Api, cb: dict):
                              artist=sess.get("artist") or t(lang, "no_title"),
                              cover=cover_label(lang, sess)),
                          kb_title(lang, sess))
+    elif data.startswith("fade:"):
+        which = data.split(":")[1]
+        key = "fade_in" if which == "in" else "fade_out"
+        default = 1.0 if which == "in" else 2.0
+        sess[key] = 0.0 if (sess.get(key) or 0) else default
+        STORE.save()
+        await show_panel(api, chat_id, sess,
+                         t(lang, "trim_title").format(range=trim_range(lang, sess)),
+                         kb_trim(lang, sess))
+    elif data == "sil":
+        sess["remove_silence"] = not sess.get("remove_silence")
+        STORE.save()
+        await show_panel(api, chat_id, sess,
+                         t(lang, "trim_title").format(range=trim_range(lang, sess)),
+                         kb_trim(lang, sess))
+    elif data == "ring":
+        sess["trim_start"] = 0.0
+        sess["trim_end"] = 30.0
+        sess["fmt"] = "mp3"
+        sess["bitrate"] = 192
+        STORE.save()
+        await api.send(chat_id, t(lang, "ring_set"))
+        res = await api.send(chat_id, t(lang, "downloading"))
+        await run_job(api, chat_id, sess, st, (res or {}).get("message_id"))
+    elif data == "al":
+        sess["step"] = "album"
+        STORE.save()
+        await api.send(chat_id, t(lang, "ask_album"))
+    elif data == "cm:frame":
+        sess["step"] = "cover_frame"
+        STORE.save()
+        await api.send(chat_id, t(lang, "ask_cover_frame"))
     elif data == "ti":
         sess["step"] = "title"
         STORE.save()
@@ -935,7 +1023,7 @@ async def on_callback(api: Api, cb: dict):
         STORE.save()
         await show_panel(api, chat_id, sess,
                          t(lang, "trim_title").format(range=trim_range(lang, sess)),
-                         kb_trim(lang))
+                         kb_trim(lang, sess))
     elif data == "cr":
         res = await api.send(chat_id, t(lang, "downloading"))
         pid = (res or {}).get("message_id")
@@ -1042,8 +1130,30 @@ async def version(request):
     return web.json_response({"ffmpeg": (v.stdout or "").splitlines()[:1]})
 
 
+async def register_webhook(session):
+    """Point Telegram at this instance when WEBHOOK_URL is configured.
+
+    Makes a service move (new host, new domain) a one-env-var job: the bot
+    registers itself on boot instead of a manual setWebhook call.
+    """
+    if not WEBHOOK_URL:
+        return
+    kw = {"url": WEBHOOK_URL, "drop_pending_updates": False,
+          "allowed_updates": ["message", "callback_query"]}
+    if WEBHOOK_SECRET:
+        kw["secret_token"] = WEBHOOK_SECRET
+    try:
+        async with session.post(f"{API}/setWebhook", json=kw) as r:
+            data = await r.json()
+        print(f"setWebhook -> {data.get('ok')} {data.get('description', '')}",
+              flush=True)
+    except Exception as e:
+        print("setWebhook failed:", e, flush=True)
+
+
 async def on_startup(app):
     app["session"] = ClientSession()
+    await register_webhook(app["session"])
 
 
 async def on_cleanup(app):
