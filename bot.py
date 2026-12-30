@@ -65,6 +65,7 @@ _seen: dict = {}
 _jobs = asyncio.Semaphore(MAX_PARALLEL)
 _cancel: dict = {}          # chat_id -> threading.Event of the running job
 _queue: dict = {}           # chat_id -> list of pending job specs
+_groups: dict = {}          # (chat_id, media_group_id) -> {"items": [...], "task": ...}
 _chat_busy: dict = {}
 
 
@@ -596,6 +597,104 @@ async def drain_queue(api: Api, chat_id):
         print("queue drain error:", e, flush=True)
 
 
+async def run_batch(api: Api, chat_id, files, st):
+    """Convert every file of a media group, one at a time."""
+    lang = st["lang"]
+    total = len(files)
+    if not total:
+        return
+    res = await api.send(chat_id, t(lang, "batch_start").format(n=total))
+    pid = (res or {}).get("message_id")
+    done = 0
+    for f in files:
+        file_id, _size, fname, _kind, dur, thumb = f
+        fmt = st["fmt"]
+        bit = int(st["bitrate"])
+        title = os.path.splitext(os.path.basename(fname or ""))[0] or "audio"
+        await _jobs.acquire()
+        _chat_busy[chat_id] = True
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                src = await fetch_source(api, file_id, td)
+                ext = "ogg" if fmt == "voice" else fmt
+                dst = os.path.join(td, "out." + ext)
+                cover = None
+                if fmt not in ("voice", "wav", "ogg") and thumb:
+                    cover = os.path.join(td, "cover.jpg")
+                    info = await api.get_file(thumb)
+                    try:
+                        await api.download(info["file_path"], cover)
+                    except Exception:
+                        cover = None
+                loop = asyncio.get_running_loop()
+                info = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None,
+                        lambda: convert(src, dst, fmt=fmt, bitrate=bit,
+                                        title=title,
+                                        artist=st.get("artist") or None,
+                                        cover=cover)),
+                    timeout=JOB_TIMEOUT)
+                caption = t(lang, "done").format(
+                    dur=dur_fmt(info["duration"]), fmt=f"{fmt.upper()} {bit}k")
+                out_name = f"{title}.{ext}"
+                if fmt == "voice":
+                    sent = await api.send_audio(chat_id, dst, out_name, title, "",
+                                                info["duration"], caption, "voice")
+                    fid = (sent or {}).get("voice", {}).get("file_id")
+                elif fmt == "mp3":
+                    sent = await api.send_audio(chat_id, dst, out_name, title, "",
+                                                info["duration"], caption, "mp3")
+                    fid = (sent or {}).get("audio", {}).get("file_id")
+                else:
+                    sent = await api.send_document(chat_id, dst, out_name, caption)
+                    fid = (sent or {}).get("document", {}).get("file_id")
+                if fid:
+                    STORE.add_file(chat_id, {"title": title, "fmt": fmt,
+                                             "bitrate": bit,
+                                             "dur": info["duration"],
+                                             "file_id": fid,
+                                             "kind": "voice" if fmt == "voice"
+                                             else "audio"})
+                done += 1
+                print(f"batch chat={chat_id} {done}/{total} fmt={fmt}"
+                      f" dur={info['duration']:.1f}", flush=True)
+                try:
+                    await api.edit(chat_id, pid, t(lang, "batch_progress").format(
+                        done=done, total=total))
+                except Exception:
+                    pass
+        except ConvertError as e:
+            await api.send(chat_id, t(lang, "failed").format(err=e))
+        except Exception as e:
+            print("batch item error:", e, flush=True)
+            await api.send(chat_id, t(lang, "failed").format(err=e))
+        finally:
+            _chat_busy.pop(chat_id, None)
+            _jobs.release()
+    try:
+        await api.edit(chat_id, pid, t(lang, "batch_done").format(
+            done=done, total=total))
+    except Exception:
+        pass
+
+
+async def _group_timer(api: Api, chat_id, gid, st):
+    await asyncio.sleep(1.2)
+    entry = _groups.pop((chat_id, gid), None)
+    if not entry or not entry.get("items"):
+        return
+    await run_batch(api, chat_id, entry["items"], st)
+
+
+async def collect_group(api: Api, chat_id, gid, found, st):
+    entry = _groups.setdefault((chat_id, gid), {"items": []})
+    entry["items"].append(found)
+    if entry.get("task"):
+        entry["task"].cancel()
+    entry["task"] = asyncio.create_task(_group_timer(api, chat_id, gid, dict(st)))
+
+
 async def run_split(api: Api, chat_id, sess, st):
     """Cut the current file in two halves and send both."""
     lang = st["lang"]
@@ -940,6 +1039,12 @@ async def on_message(api: Api, msg: dict):
                              kb_title(lang, sess))
         else:
             await api.send(chat_id, t(lang, "send_file"))
+        raise FinalAnswer()
+
+    # ---- a media group (3-4 files at once): batch convert
+    found = extract_file(msg)
+    if found and msg.get("media_group_id"):
+        await collect_group(api, chat_id, msg["media_group_id"], found, st)
         raise FinalAnswer()
 
     # ---- collecting files for a join
