@@ -30,8 +30,8 @@ from aiohttp import web, ClientSession, FormData, ClientTimeout
 
 import converter
 from converter import (MAX_DOWNLOAD_BYTES, ConvertError, convert,
-                       convert_split, describe_steps, extract_cover,
-                       probe_duration)
+                       convert_join, convert_split, describe_steps,
+                       extract_cover, probe_duration)
 from store import Store
 from remote_store import UpstashState, restore
 from texts import LANG_NAMES, LANGS, t
@@ -267,7 +267,15 @@ def kb_result(lang):
         [(t(lang, "btn_trim"), "tr"), (t(lang, "btn_effects"), "ef")],
         [(t(lang, "btn_title"), "tt"), (t(lang, "btn_format"), "fm")],
         [(t(lang, "btn_ringtone"), "ring"), (t(lang, "btn_all"), "ao")],
+        [(t(lang, "btn_join"), "jn")],
         [(t(lang, "btn_create"), "cr")],
+    ])
+
+
+def kb_join(lang, n=0):
+    return kb([
+        [(t(lang, "btn_join_now") + (f" ({n})" if n else ""), "jng")],
+        [(t(lang, "btn_back"), "res")],
     ])
 
 
@@ -471,6 +479,94 @@ async def fetch_source(api: Api, file_id, dest_dir, log=None):
 
 
 # ------------------------------------------------------------------ job
+async def run_join(api: Api, chat_id, sess, st):
+    """Join the collected files (2-3) into one and send it."""
+    lang = st["lang"]
+    files = list(sess.get("join_files") or [])
+    if len(files) < 2:
+        await api.send(chat_id, t(lang, "join_need_two"), kb_join(lang, len(files)))
+        return
+    fmt = sess.get("fmt") or st["fmt"]
+    bit = int(sess.get("bitrate") or st["bitrate"])
+    title = sess.get("title") or "Joined audio"
+
+    if _chat_busy.get(chat_id) or _jobs.locked():
+        await api.send(chat_id, t(lang, "busy"))
+        return
+    await _jobs.acquire()
+    _chat_busy[chat_id] = True
+    progress_id = None
+    try:
+        res = await api.send(chat_id, t(lang, "downloading"))
+        progress_id = (res or {}).get("message_id")
+        with tempfile.TemporaryDirectory() as td:
+            sources = []
+            for i, f in enumerate(files, 1):
+                sources.append(await fetch_source(api, f["file_id"], td))
+            ext = "ogg" if fmt == "voice" else fmt
+            dst = os.path.join(td, "joined." + ext)
+            try:
+                await api.edit(chat_id, progress_id,
+                               t(lang, "converting").format(steps="Join"))
+            except Exception:
+                pass
+            loop = asyncio.get_running_loop()
+            info = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None,
+                    lambda: convert_join(
+                        sources, dst,
+                        effects=sess.get("effects") or [],
+                        speed=sess.get("speed") or 1.0,
+                        pitch_change=sess.get("pitch") or False,
+                        fmt=fmt, bitrate=bit, title=title,
+                        pitch_semitones=sess.get("pitch_semitones") or 0.0,
+                        fade_in=sess.get("fade_in") or 0.0,
+                        fade_out=sess.get("fade_out") or 0.0,
+                        remove_silence=bool(sess.get("remove_silence")))),
+                timeout=JOB_TIMEOUT)
+            caption = t(lang, "join_done").format(
+                n=len(sources), dur=dur_fmt(info["duration"]),
+                fmt=f"{fmt.upper()} {bit}k")
+            fname = f"{title}.{ext}"
+            if fmt == "voice":
+                sent = await api.send_audio(chat_id, dst, fname, title, "",
+                                            info["duration"], caption, "voice")
+                file_id = (sent or {}).get("voice", {}).get("file_id")
+            elif fmt == "mp3":
+                sent = await api.send_audio(chat_id, dst, fname, title, "",
+                                            info["duration"], caption, "mp3")
+                file_id = (sent or {}).get("audio", {}).get("file_id")
+            else:
+                sent = await api.send_document(chat_id, dst, fname, caption)
+                file_id = (sent or {}).get("document", {}).get("file_id")
+            if file_id:
+                STORE.add_file(chat_id, {"title": title, "fmt": fmt,
+                                         "bitrate": bit, "dur": info["duration"],
+                                         "file_id": file_id,
+                                         "kind": "voice" if fmt == "voice"
+                                         else "audio"})
+            print(f"join chat={chat_id} parts={info['parts']}"
+                  f" dur={info['duration']:.1f} size={info['size']}", flush=True)
+        sess["step"] = None
+        sess["join_files"] = []
+        STORE.save()
+        try:
+            await api.edit(chat_id, progress_id, caption)
+        except Exception:
+            pass
+    except ConvertError as e:
+        await api.send(chat_id, t(lang, "failed").format(err=e))
+    except asyncio.TimeoutError:
+        await api.send(chat_id, t(lang, "failed").format(err="took too long"))
+    except Exception as e:
+        print("join error:", e, flush=True)
+        await api.send(chat_id, t(lang, "failed").format(err=e))
+    finally:
+        _chat_busy.pop(chat_id, None)
+        _jobs.release()
+
+
 async def run_split(api: Api, chat_id, sess, st):
     """Cut the current file in two halves and send both."""
     lang = st["lang"]
@@ -797,6 +893,20 @@ async def on_message(api: Api, msg: dict):
             await api.send(chat_id, t(lang, "send_file"))
         raise FinalAnswer()
 
+    # ---- collecting files for a join
+    found = extract_file(msg)
+    if found and step == "join":
+        files = sess.setdefault("join_files", [])
+        if len(files) >= 3:
+            await api.send(chat_id, t(lang, "join_full"), kb_join(lang, len(files)))
+            raise FinalAnswer()
+        files.append({"file_id": found[0], "name": found[2],
+                      "dur": found[4] or 0})
+        STORE.save()
+        await api.send(chat_id, t(lang, "join_got").format(
+            n=len(files), name=found[2]), kb_join(lang, len(files)))
+        raise FinalAnswer()
+
     # ---- a new video / audio file
     found = extract_file(msg)
     if found:
@@ -1111,6 +1221,13 @@ async def on_callback(api: Api, cb: dict):
         await show_panel(api, chat_id, sess,
                          t(lang, "trim_title").format(range=trim_range(lang, sess)),
                          kb_trim(lang, sess))
+    elif data == "jn":
+        sess["step"] = "join"
+        sess["join_files"] = []
+        STORE.save()
+        await api.send(chat_id, t(lang, "join_ask"), kb_join(lang, 0))
+    elif data == "jng":
+        await run_join(api, chat_id, sess, st)
     elif data == "sp":
         await run_split(api, chat_id, sess, st)
     elif data == "ring":
