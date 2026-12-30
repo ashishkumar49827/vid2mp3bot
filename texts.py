@@ -73,6 +73,9 @@ T = {
         "ring_set": "Ringtone ban gayi - 30 second. Aur kuch badalna hai?",
         "silence_off": "Beech ki silence hatao",
         "ask_album": "Album ka naam likho (ya /skip):",
+        "btn_split": "✂️ Do hisson me todo",
+        "split_part": "Hissa {part}/2 · {dur} · {fmt}",
+        "split_done": "Do hisse taiyar - upar dono bhej diye.",
         "cover_frame_btn": "🎞 Cover: video ka frame (second chuno)",
 
         "speed_row": "Speed (pitch same rahega): {speed}",
@@ -194,6 +197,9 @@ T = {
         "ring_set": "Ringtone ready - 30 seconds. Anything else to change?",
         "silence_off": "Remove silence in the middle",
         "ask_album": "Album name (or /skip):",
+        "btn_split": "✂️ Split in two",
+        "split_part": "Part {part}/2 · {dur} · {fmt}",
+        "split_done": "Both halves are ready - sent above.",
         "cover_frame_btn": "🎞 Cover: a frame from the video",
 
         "speed_row": "Speed (pitch stays same): {speed}",
@@ -295,6 +301,9 @@ T["hi"].update({
     "ring_set": "रिंगटोन बन गई - 30 सेकंड। और कुछ बदलना है?",
     "silence_off": "बीच की साइलेंस हटाओ",
     "ask_album": "एल्बम का नाम लिखो (या /skip):",
+    "btn_split": "✂️ दो हिस्सों में तोड़ो",
+    "split_part": "हिस्सा {part}/2 · {dur} · {fmt}",
+    "split_done": "दोनों हिस्से तैयार - ऊपर भेज दिए।",
     "cover_frame_btn": "🎞 कवर: वीडियो का फ्रेम (सेकंड चुनो)",
 
     "btn_ringtone": "🔔 रिंगटोन (30s)",
