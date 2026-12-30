@@ -158,11 +158,17 @@ class Api:
         return await self.call("editMessageText", **kw)
 
     async def ack(self, cb_id, text=None, alert=False):
+        """Best effort: Telegram rejects ids older than a retry, and that must
+        never turn into a failed update (which would be retried forever)."""
         kw = {"callback_query_id": cb_id}
         if text:
             kw["text"] = text
             kw["show_alert"] = alert
-        return await self.call("answerCallbackQuery", **kw)
+        try:
+            return await self.call("answerCallbackQuery", **kw)
+        except Exception as e:
+            print(f"ack skipped: {e}", flush=True)
+            return None
 
     async def get_file(self, file_id):
         return await self.call("getFile", file_id=file_id)
@@ -1097,10 +1103,12 @@ async def webhook(request: web.Request):
             set_state(uid, "done")
         except Exception as e:
             print(f"update {uid} error: {e}", file=sys.stderr, flush=True)
-            set_state(uid, "failed")
+            # A callback query cannot be retried usefully (its id expires and
+            # the retry would repeat the same UI action), so finish it.
+            set_state(uid, "done" if "callback_query" in update else "failed")
             try:
                 chat_id = _update_chat_id(update)
-                if chat_id:
+                if chat_id and "callback_query" not in update:
                     lang = STORE.settings(chat_id)["lang"]
                     await api.send(chat_id, t(lang, "failed").format(
                         err="internal error"))
