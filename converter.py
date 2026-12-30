@@ -267,15 +267,21 @@ def convert(src: str, dst: str, effects=(), speed=1.0, pitch_change=False,
         if total and trim_start >= total - 0.2:
             raise ConvertError("trim start is after the end of the file")
 
+    # -t is an OUTPUT duration, so a tempo change has to be divided out of it
+    tempo = effective_tempo(effects, speed)
+
+    def _out_len(seconds: float) -> float:
+        return max(0.1, float(seconds) / (tempo if tempo > 0 else 1.0))
+
     out_dur = 0.0
     if trim_start and trim_end:
-        out_dur = max(0.1, trim_end - trim_start)
+        out_dur = _out_len(trim_end - trim_start)
     elif trim_end:
-        out_dur = trim_end
+        out_dur = _out_len(trim_end)
     elif trim_start:
-        out_dur = max(0.1, probe_duration(src) - trim_start)
+        out_dur = _out_len(max(0.1, probe_duration(src) - trim_start))
     else:
-        out_dur = probe_duration(src)
+        out_dur = _out_len(probe_duration(src))
 
     # voice notes, WAV and OGG carry no cover art (ogg/vorbis cannot hold an
     # attached picture stream; asking for one makes ffmpeg write no packets)
@@ -291,9 +297,9 @@ def convert(src: str, dst: str, effects=(), speed=1.0, pitch_change=False,
 
     # -t is an OUTPUT option: after every -i
     if trim_start and trim_end:
-        cmd += ["-t", f"{max(0.1, trim_end - trim_start):.3f}"]
+        cmd += ["-t", f"{_out_len(trim_end - trim_start):.3f}"]
     elif trim_end:
-        cmd += ["-t", f"{trim_end:.3f}"]
+        cmd += ["-t", f"{_out_len(trim_end):.3f}"]
 
     cmd += ["-map", "0:a:0", "-sn", "-dn"]
     if use_cover:
