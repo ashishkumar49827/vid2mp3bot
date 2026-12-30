@@ -568,7 +568,10 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
             print(f"job chat={chat_id} fmt={fmt} bit={bit} dur={info['duration']:.1f}"
                   f" size={info['size']} effects={sess.get('effects')}"
                   f" speed={sess.get('speed')} pitch={sess.get('pitch')}"
-                  f" trim={trim} secs={dt:.1f} dl={t_dl:.1f}"
+                  f" trim={trim} fade={sess.get('fade_in') or 0}/{sess.get('fade_out') or 0}"
+                  f" sil={bool(sess.get('remove_silence'))}"
+                  f" cover={sess.get('cover')}"
+                  f" secs={dt:.1f} dl={t_dl:.1f}"
                   f" conv={t_cv:.1f} up={time.monotonic() - t_up0:.1f}",
                   flush=True)
         if file_id:
