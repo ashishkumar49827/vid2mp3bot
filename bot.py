@@ -24,6 +24,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 
 from aiohttp import web, ClientSession, FormData, ClientTimeout
@@ -62,6 +63,8 @@ STORE = Store(on_change=_mark_dirty)
 # update_id -> [state, ts]; state in {"processing", "done", "failed"}
 _seen: dict = {}
 _jobs = asyncio.Semaphore(MAX_PARALLEL)
+_cancel: dict = {}          # chat_id -> threading.Event of the running job
+_queue: dict = {}           # chat_id -> list of pending job specs
 _chat_busy: dict = {}
 
 
@@ -564,7 +567,31 @@ async def run_join(api: Api, chat_id, sess, st):
         await api.send(chat_id, t(lang, "failed").format(err=e))
     finally:
         _chat_busy.pop(chat_id, None)
+        _cancel.pop(chat_id, None)
         _jobs.release()
+        asyncio.create_task(drain_queue(api, chat_id))
+
+
+async def drain_queue(api: Api, chat_id):
+    """Run the next queued job for this chat, if any."""
+    pending = _queue.get(chat_id) or []
+    if not pending:
+        return
+    spec = pending.pop(0)
+    try:
+        st = STORE.settings(chat_id)
+        sess = STORE.session(chat_id)
+        sess.update({k: v for k, v in spec["sess"].items()
+                     if k in ("trim_start", "trim_end", "effects", "speed",
+                              "pitch", "pitch_semitones", "fade_in",
+                              "fade_out", "remove_silence", "fmt",
+                              "bitrate", "title", "artist", "album",
+                              "cover", "cover_frame", "file_id",
+                              "file_name", "src_dur", "auto_cover_id")})
+        STORE.save()
+        await run_job(api, chat_id, sess, st)
+    except Exception as e:
+        print("queue drain error:", e, flush=True)
 
 
 async def run_split(api: Api, chat_id, sess, st):
@@ -676,14 +703,17 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
             pass
 
     if _chat_busy.get(chat_id):
-        await api.send(chat_id, t(lang, "busy"))
-        return
-    if _jobs.locked():
-        await api.send(chat_id, t(lang, "busy"))
+        pending = _queue.setdefault(chat_id, [])
+        if len(pending) >= 3:
+            await api.send(chat_id, t(lang, "queue_full"))
+            return
+        pending.append({"sess": dict(sess), "st": dict(st), "kind": "job"})
+        await api.send(chat_id, t(lang, "queued").format(n=len(pending)))
         return
 
     await _jobs.acquire()
     _chat_busy[chat_id] = True
+    _cancel[chat_id] = threading.Event()
     t0 = time.monotonic()
     try:
         steps = describe_steps(sess.get("effects") or [], sess.get("speed") or 1.0,
@@ -714,6 +744,13 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
             ext = "ogg" if fmt == "voice" else fmt      # every FORMATS entry maps to its own ext
             dst = os.path.join(td, "output." + ext)
             await say(t(lang, "converting").format(steps=steps))
+            try:
+                if progress_id:
+                    await api.edit(chat_id, progress_id,
+                                   t(lang, "converting").format(steps=steps),
+                                   [[(t(lang, "btn_cancel"), "cx")]])
+            except Exception:
+                pass
             t_cv0 = time.monotonic()
             loop = asyncio.get_running_loop()
             info = await asyncio.wait_for(
@@ -730,7 +767,8 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
                                     fade_out=sess.get("fade_out") or 0.0,
                                     remove_silence=bool(sess.get("remove_silence")),
                                     title=title, artist=artist,
-                                    album=sess.get("album"), cover=cover)),
+                                    album=sess.get("album"), cover=cover,
+                                    cancel=_cancel.get(chat_id))),
                 timeout=JOB_TIMEOUT)
             t_cv = time.monotonic() - t_cv0
             await say(t(lang, "uploading"))
@@ -1221,6 +1259,14 @@ async def on_callback(api: Api, cb: dict):
         await show_panel(api, chat_id, sess,
                          t(lang, "trim_title").format(range=trim_range(lang, sess)),
                          kb_trim(lang, sess))
+    elif data == "cx":
+        ev = _cancel.get(chat_id)
+        if ev is not None:
+            ev.set()
+            await api.send(chat_id, t(lang, "cancel_sent"))
+        else:
+            await api.send(chat_id, t(lang, "nothing_to_cancel"))
+        raise FinalAnswer()
     elif data == "jn":
         sess["step"] = "join"
         sess["join_files"] = []
