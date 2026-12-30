@@ -1,8 +1,8 @@
 """Per-chat state: settings, the live edit session, and the file history.
 
-Everything lives in one JSON file on local disk. Render's disk is ephemeral,
-so this survives a process restart but not a redeploy - the bot says so in
-"My files" when a stored file cannot be resent.
+Everything lives in one JSON file on local disk, and a copy is pushed to a
+free Upstash Redis (see remote_store.py) so a redeploy on a host with an
+ephemeral disk does not wipe settings, language or the file list.
 """
 import json
 import os
@@ -40,8 +40,9 @@ def new_session() -> dict:
 
 
 class Store:
-    def __init__(self, path: str = None):
+    def __init__(self, path: str = None, on_change=None):
         self.path = path or os.path.join(DATA_DIR, "state.json")
+        self.on_change = on_change      # called after every successful save
         self.lock = threading.RLock()
         self.data = {"chats": {}}
         self._load()
@@ -64,6 +65,11 @@ class Store:
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(self.data, f, ensure_ascii=False)
                 os.replace(tmp, self.path)
+                if self.on_change:
+                    try:
+                        self.on_change()
+                    except Exception:
+                        pass
             except Exception as e:      # disk problems must never break a job
                 print("store save failed:", e, flush=True)
 
