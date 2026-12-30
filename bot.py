@@ -1012,7 +1012,9 @@ async def on_callback(api: Api, cb: dict):
                          kb_trim(lang, sess))
     elif data == "ring":
         sess["trim_start"] = 0.0
-        sess["trim_end"] = 30.0
+        _dur = float(sess.get("src_dur") or 0)
+        # a ringtone is at most 30s, but never longer than the file itself
+        sess["trim_end"] = min(30.0, _dur) if _dur else 30.0
         sess["fmt"] = "mp3"
         sess["bitrate"] = 192
         STORE.save()
