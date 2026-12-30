@@ -342,6 +342,55 @@ def convert(src: str, dst: str, effects=(), speed=1.0, pitch_change=False,
             "codec": probe_audio_codec(dst)}
 
 
+def convert_split(src: str, dst_a: str, dst_b: str, **kw) -> dict:
+    """Cut src in two halves in a single ffmpeg pass (same options both sides).
+
+    Returns {"a": {...}, "b": {...}, "mid": seconds}.
+    """
+    fmt = kw.get("fmt", "mp3")
+    if fmt not in FORMATS:
+        raise ConvertError("unsupported format")
+    if not has_audio_stream(src):
+        raise ConvertError("this file has no audio track")
+    total = probe_duration(src)
+    if not total or total < 1.0:
+        raise ConvertError("this file is too short to split")
+    mid = round(total / 2.0, 3)
+
+    tempo = effective_tempo(kw.get("effects") or (), kw.get("speed") or 1.0)
+    def _len(seconds):
+        return max(0.1, float(seconds) / (tempo if tempo > 0 else 1.0))
+
+    chain = build_filter_chain(
+        kw.get("effects") or (), kw.get("speed") or 1.0,
+        kw.get("pitch_change") or False, kw.get("pitch_semitones") or 0.0,
+        kw.get("fade_in") or 0.0, kw.get("fade_out") or 0.0,
+        bool(kw.get("remove_silence")), _len(mid))
+    audio_args = _audio_args(fmt, int(kw.get("bitrate") or 192))
+
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", src,
+           "-map", "0:a:0", "-sn", "-dn", "-vn"]
+    for dst, length in ((dst_a, mid), (dst_b, total - mid)):
+        cmd += ["-t", f"{_len(length):.3f}", "-af", chain] + audio_args + [dst]
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=FFMPEG_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise ConvertError("conversion took too long (try a shorter file)")
+    if proc.returncode != 0:
+        msg = (proc.stderr or "").strip().splitlines()
+        detail = msg[-1][:160] if msg else "ffmpeg failed"
+        raise ConvertError(f"ffmpeg could not process this file ({detail})")
+    out = {"mid": mid}
+    for key, dst in (("a", dst_a), ("b", dst_b)):
+        if not os.path.exists(dst) or os.path.getsize(dst) == 0:
+            raise ConvertError("split produced an empty file")
+        out[key] = {"size": os.path.getsize(dst), "duration": probe_duration(dst),
+                    "codec": probe_audio_codec(dst)}
+    return out
+
+
 def video_to_mp3(src_path: str, dst_path: str) -> int:
     """Legacy plain conversion (kept so the old call path still works)."""
     if not has_audio_stream(src_path):
