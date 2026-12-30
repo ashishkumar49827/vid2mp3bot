@@ -277,8 +277,10 @@ def convert(src: str, dst: str, effects=(), speed=1.0, pitch_change=False,
     else:
         out_dur = probe_duration(src)
 
-    # voice notes and WAV carry no cover art
-    use_cover = bool(cover) and os.path.exists(cover) and fmt not in ("voice", "wav")
+    # voice notes, WAV and OGG carry no cover art (ogg/vorbis cannot hold an
+    # attached picture stream; asking for one makes ffmpeg write no packets)
+    use_cover = (bool(cover) and os.path.exists(cover)
+                 and fmt not in ("voice", "wav", "ogg"))
 
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
     if trim_start:
