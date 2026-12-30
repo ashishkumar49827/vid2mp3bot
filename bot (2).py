@@ -522,7 +522,7 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
             elif sess.get("cover") == "none":
                 cover = None
 
-            ext = {"mp3": "mp3", "m4a": "m4a", "voice": "ogg"}[fmt]
+            ext = "ogg" if fmt == "voice" else fmt      # every FORMATS entry maps to its own ext
             dst = os.path.join(td, "output." + ext)
             await say(t(lang, "converting").format(steps=steps))
             t_cv0 = time.monotonic()
@@ -1012,11 +1012,14 @@ async def on_callback(api: Api, cb: dict):
                          kb_trim(lang, sess))
     elif data == "ring":
         sess["trim_start"] = 0.0
-        sess["trim_end"] = 30.0
+        _dur = float(sess.get("src_dur") or 0)
+        # a ringtone is at most 30s, but never longer than the file itself
+        sess["trim_end"] = min(30.0, _dur) if _dur else 30.0
         sess["fmt"] = "mp3"
         sess["bitrate"] = 192
         STORE.save()
-        await api.send(chat_id, t(lang, "ring_set"))
+        # the job's own caption reports the real length, so no "30 second"
+        # claim is made up front (a 15s source cannot become a 30s ringtone)
         res = await api.send(chat_id, t(lang, "downloading"))
         await run_job(api, chat_id, sess, st, (res or {}).get("message_id"))
     elif data == "al":
