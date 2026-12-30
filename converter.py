@@ -342,6 +342,58 @@ def convert(src: str, dst: str, effects=(), speed=1.0, pitch_change=False,
             "codec": probe_audio_codec(dst)}
 
 
+def convert_join(sources, dst: str, **kw) -> dict:
+    """Join 2-3 files into one, then apply the usual options in one pass."""
+    fmt = kw.get("fmt", "mp3")
+    if fmt not in FORMATS:
+        raise ConvertError("unsupported format")
+    sources = [s for s in sources if s]
+    if len(sources) < 2:
+        raise ConvertError("need at least two files to join")
+    for s in sources:
+        if not has_audio_stream(s):
+            raise ConvertError("one of the files has no audio track")
+
+    chain = build_filter_chain(
+        kw.get("effects") or (), kw.get("speed") or 1.0,
+        kw.get("pitch_change") or False, kw.get("pitch_semitones") or 0.0,
+        kw.get("fade_in") or 0.0, kw.get("fade_out") or 0.0,
+        bool(kw.get("remove_silence")), 0.0)
+
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    for s in sources:
+        cmd += ["-i", s]
+    parts = []
+    labels = ""
+    for i in range(len(sources)):
+        parts.append(f"[{i}:a]aresample={SR},"
+                     f"aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]")
+        labels += f"[a{i}]"
+    graph = ";".join(parts) + f";{labels}concat=n={len(sources)}:v=0:a=1[cat]"
+    graph += f";[cat]{chain}[out]"
+    cmd += ["-filter_complex", graph, "-map", "[out]", "-sn", "-dn"]
+    cmd += _audio_args(fmt, int(kw.get("bitrate") or 192))
+    if kw.get("title"):
+        cmd += ["-metadata", f"title={kw['title']}"]
+    if kw.get("artist"):
+        cmd += ["-metadata", f"artist={kw['artist']}"]
+    cmd.append(dst)
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=FFMPEG_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise ConvertError("conversion took too long (try shorter files)")
+    if proc.returncode != 0:
+        msg = (proc.stderr or "").strip().splitlines()
+        detail = msg[-1][:160] if msg else "ffmpeg failed"
+        raise ConvertError(f"ffmpeg could not process these files ({detail})")
+    if not os.path.exists(dst) or os.path.getsize(dst) == 0:
+        raise ConvertError("join produced an empty file")
+    return {"size": os.path.getsize(dst), "duration": probe_duration(dst),
+            "codec": probe_audio_codec(dst), "parts": len(sources)}
+
+
 def convert_split(src: str, dst_a: str, dst_b: str, **kw) -> dict:
     """Cut src in two halves in a single ffmpeg pass (same options both sides).
 
