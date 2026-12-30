@@ -504,8 +504,10 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
         steps = describe_steps(sess.get("effects") or [], sess.get("speed") or 1.0,
                                sess.get("pitch") or False, trim, fmt, bit)
         await say(t(lang, "downloading"))
+        t_dl0 = time.monotonic()
         with tempfile.TemporaryDirectory() as td:
             src = await fetch_source(api, sess["file_id"], td)
+            t_dl = time.monotonic() - t_dl0
             # cover art
             cover = None
             cid = sess.get("cover_file_id")
@@ -520,9 +522,10 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
             elif sess.get("cover") == "none":
                 cover = None
 
-            ext = {"mp3": "mp3", "m4a": "m4a", "voice": "ogg"}[fmt]
+            ext = "ogg" if fmt == "voice" else fmt      # every FORMATS entry maps to its own ext
             dst = os.path.join(td, "output." + ext)
             await say(t(lang, "converting").format(steps=steps))
+            t_cv0 = time.monotonic()
             loop = asyncio.get_running_loop()
             info = await asyncio.wait_for(
                 loop.run_in_executor(
@@ -540,7 +543,9 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
                                     title=title, artist=artist,
                                     album=sess.get("album"), cover=cover)),
                 timeout=JOB_TIMEOUT)
+            t_cv = time.monotonic() - t_cv0
             await say(t(lang, "uploading"))
+            t_up0 = time.monotonic()
             fname = f"{title}.{ext}"
             caption = t(lang, "done").format(dur=dur_fmt(info["duration"]),
                                              fmt=f"{fmt.upper()} {bit}k")
@@ -559,7 +564,9 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
             print(f"job chat={chat_id} fmt={fmt} bit={bit} dur={info['duration']:.1f}"
                   f" size={info['size']} effects={sess.get('effects')}"
                   f" speed={sess.get('speed')} pitch={sess.get('pitch')}"
-                  f" trim={trim} secs={dt:.1f}", flush=True)
+                  f" trim={trim} secs={dt:.1f} dl={t_dl:.1f}"
+                  f" conv={t_cv:.1f} up={time.monotonic() - t_up0:.1f}",
+                  flush=True)
         if file_id:
             STORE.add_file(chat_id, {"title": title, "fmt": fmt, "bitrate": bit,
                                      "dur": info["duration"], "file_id": file_id,
@@ -1167,8 +1174,37 @@ async def register_webhook(session):
         print("setWebhook failed:", e, flush=True)
 
 
+KEEPALIVE_EVERY = int(os.environ.get("KEEPALIVE_EVERY", "600"))
+
+
+async def keepalive_loop(url: str):
+    """Ping our own /health so Render's free plan does not spin us down.
+
+    Render sleeps a free service after 15 idle minutes; a 10-minute self-ping
+    keeps it warm 24x7 (~720 instance hours a month, inside the 750 budget).
+    """
+    if not url:
+        return
+    base = url.rstrip("/")
+    if "/webhook/" in base:                 # WEBHOOK_URL = .../webhook/<secret>
+        base = base.split("/webhook/", 1)[0]
+    elif base.endswith("/webhook"):
+        base = base.rsplit("/", 1)[0]
+    target = base + "/health"
+    while True:
+        try:
+            await asyncio.sleep(KEEPALIVE_EVERY)
+            async with ClientSession(timeout=ClientTimeout(total=25)) as s:
+                async with s.get(target) as r:
+                    await r.text()
+        except Exception as e:      # a failed ping must never kill the loop
+            print("keepalive error:", e, flush=True)
+
+
 async def on_startup(app):
     app["session"] = ClientSession()
+    app["keepalive_task"] = asyncio.create_task(
+        keepalive_loop(os.environ.get("WEBHOOK_URL", "")))
     if REMOTE.enabled:
         data = await REMOTE.pull()
         if data and restore(STORE, data):
@@ -1179,9 +1215,10 @@ async def on_startup(app):
 
 
 async def on_cleanup(app):
-    t = app.get("remote_task")
-    if t:
-        t.cancel()
+    for key in ("remote_task", "keepalive_task"):
+        t = app.get(key)
+        if t:
+            t.cancel()
     if REMOTE.enabled and REMOTE.dirty:
         await REMOTE.push(STORE.data)
     await REMOTE.close()
