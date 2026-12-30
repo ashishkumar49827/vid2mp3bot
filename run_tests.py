@@ -287,6 +287,20 @@ async def main():
         RESULTS.append(("  -> m4a 320k " + json.dumps(m), True, ""))
         check("m4a: aac codec", m["codec"] == "aac", m["codec"])
 
+    # 5b - every advertised format must actually convert and send
+    # (ogg used to fail here: it got a cover attached and ogg cannot hold one)
+    import converter as _conv
+    for _fmt in _conv.FORMATS:
+        api.reset()
+        await run(api, cb("f:" + _fmt))
+        await run(api, cb("cr"))
+        sent = [x for x in api.sent]
+        check(f"format {_fmt}: something sent", len(sent) == 1, sent)
+        if sent:
+            m = measure(sent[0]["path"])
+            check(f"format {_fmt}: file has audio",
+                  (m.get("dur") or 0) > 0.5, m)
+
     # 6 - voice format
     api.reset()
     await run(api, cb("f:voice"))
@@ -329,6 +343,37 @@ async def main():
     check("edit mode: options panel shown",
           any("All options" in x or "सभी" in x for x in api.texts()), api.texts())
 
+    # 8a - fade and silence-cut actually change the audio, not just the label
+    def head_rms(path, secs=0.3):
+        pr = subprocess.run(["ffmpeg", "-hide_banner", "-i", path, "-t", str(secs),
+                             "-af", "astats=metadata=1:reset=0", "-f", "null", "-"],
+                            capture_output=True, text=True)
+        vals = re.findall(r"RMS level dB:\s*(-?[\d.]+|-inf)", pr.stderr)
+        return float(vals[-1]) if vals and vals[-1] != "-inf" else None
+
+    plain = os.path.join(TMP, "plain.mp3")
+    faded = os.path.join(TMP, "faded.mp3")
+    import converter as _c
+    _c.convert(SRC, plain, fmt="mp3", bitrate=192)
+    _c.convert(SRC, faded, fmt="mp3", bitrate=192, fade_in=1.5)
+    r_plain, r_faded = head_rms(plain), head_rms(faded)
+    check("fade in: start is quieter",
+          r_plain is not None and r_faded is not None and r_faded < r_plain - 6,
+          (r_plain, r_faded))
+
+    gaps = os.path.join(TMP, "gaps.mp3")
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                    "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=2",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                    "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[a]",
+                    "-map", "[a]", gaps], check=True)
+    cut = os.path.join(TMP, "cut.mp3")
+    cinfo = _c.convert(gaps, cut, fmt="mp3", bitrate=192, remove_silence=True)
+    check("silence cut: file gets shorter",
+          cinfo["duration"] < _c.probe_duration(gaps) - 1.0,
+          (round(_c.probe_duration(gaps), 2), round(cinfo["duration"], 2)))
+
     # 8b - every text key the bot uses exists in all three languages
     import texts as _texts
     used = set(re.findall(r't\((?:lang|st\["lang"\]|code),\s*"([a-z0-9_]+)"',
@@ -342,6 +387,22 @@ async def main():
     check("i18n: cover_frame formats with {sec}",
           _texts.t("hn", "cover_frame").format(sec=5).endswith("5s"),
           _texts.t("hn", "cover_frame"))
+
+    # 8c - cover from a chosen video frame (used to be swallowed by cm:auto)
+    api.reset()
+    await run(api, cb("cm:frame"))
+    check("cover frame: asks for the second",
+          any("second" in x.lower() for x in api.texts()), api.texts())
+    await run(api, msg("5"))
+    check("cover frame: second stored",
+          bot.STORE.session(CHAT).get("cover_frame") == 5.0,
+          bot.STORE.session(CHAT).get("cover_frame"))
+    api.reset()
+    await run(api, cb("cr"))
+    check("cover frame: converted with cover", len(api.sent) == 1, api.sent)
+    if api.sent:
+        m = measure(api.sent[0]["path"])
+        check("cover frame: APIC stream present", bool(m.get("cover")), m)
 
     # 9 - all options summary
     api.reset()
