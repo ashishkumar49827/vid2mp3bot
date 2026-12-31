@@ -83,3 +83,8 @@ python3 tests/run_tests.py /path/to/a/video.mp4
 ```
 Runs the real handlers against a fake Telegram API, converts real files and
 prints duration / size / codec / cover / LUFS / true peak for every output.
+
+## License
+
+Is project me TinyASR (GPL-3.0) use hua hai, isliye ye project bhi GPL-3.0 hai.
+This project uses TinyASR (https://github.com/dkaraush/tinyasr), licensed under GPL-3.0, so this project is licensed under GPL-3.0 as well. See LICENSE.

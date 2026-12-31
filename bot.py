@@ -22,6 +22,7 @@ Delivery semantics (explicit, no stronger claim is made):
 import asyncio
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -46,6 +47,8 @@ MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "2"))
 ACK_DEADLINE = 45          # answer Telegram within this many seconds
 JOB_TIMEOUT = 600          # hard cap for one conversion job
 VIDEO_MAX_MB = 6           # free Render: bigger videos are too slow to fetch
+ASR_DIR = os.environ.get("ASR_DIR", "/app/models")
+ASR_TIMEOUT = 240          # seconds for one transcription
 DOWNLOAD_TIMEOUT = ClientTimeout(total=300)
 UPLOAD_TIMEOUT = ClientTimeout(total=300)
 DATA_DIR = os.environ.get("DATA_DIR", "/tmp/vid2mp3")
@@ -269,6 +272,7 @@ def kb_main(lang):
     return kb([
         [(t(lang, "btn_settings"), "st"), (t(lang, "btn_files"), "fls")],
         [(t(lang, "btn_how"), "how"), (t(lang, "btn_lang"), "lang")],
+        [(t(lang, "btn_text"), "asr")],
         [(t(lang, "btn_free"), "free"), (t(lang, "btn_invite"), "inv")],
     ])
 
@@ -787,6 +791,81 @@ async def run_split(api: Api, chat_id, sess, st):
         await api.send(chat_id, t(lang, "failed").format(err=e))
     finally:
         _chat_busy.pop(chat_id, None)
+        _jobs.release()
+
+
+def _asr_text(raw: str) -> str:
+    """Join the JSON arrays tinyasr_cli prints into one plain transcript."""
+    import json
+    parts = []
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if not line.startswith("["):
+            continue
+        try:
+            items = json.loads(line)
+        except Exception:
+            continue
+        for it in items:
+            word = (it.get("text") or "").strip()
+            if word:
+                parts.append(word)
+    return " ".join(parts).strip()
+
+
+async def run_transcribe(api: Api, chat_id, sess, st, lang_code):
+    """Transcribe the current file with tinyasr (one job at a time)."""
+    lang = st["lang"]
+    fid = sess.get("file_id")
+    if not fid:
+        await api.send(chat_id, t(lang, "asr_no_file"))
+        return False
+    if _chat_busy.get(chat_id):
+        await api.send(chat_id, t(lang, "queued").format(n=1))
+        return False
+    await _jobs.acquire()
+    _chat_busy[chat_id] = True
+    try:
+        await api.send(chat_id, t(lang, "asr_running"))
+        loop = asyncio.get_running_loop()
+        with tempfile.TemporaryDirectory() as td:
+            src = await fetch_source(api, fid, td)
+            raw_path = os.path.join(td, "a.f32")
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-ac", "1",
+                            "-ar", "16000", "-f", "f32le", raw_path],
+                           capture_output=True, timeout=180)
+            model = os.path.join(ASR_DIR, "hi.tzf" if lang_code == "hi" else "en.tzf")
+            vad = os.path.join(ASR_DIR, "vad.onnx")
+            t0 = time.monotonic()
+            proc = await asyncio.wait_for(
+                loop.run_in_executor(None, lambda: subprocess.run(
+                    ["tinyasr_cli", model, vad, lang_code, raw_path, "1"],
+                    capture_output=True, text=True, timeout=ASR_TIMEOUT)),
+                timeout=ASR_TIMEOUT + 30)
+            secs = time.monotonic() - t0
+            text = _asr_text(proc.stdout)
+            if proc.returncode != 0 or not text:
+                err = (proc.stderr or "no speech").strip().splitlines()[-1][:120]
+                print(f"asr chat={chat_id} lang={lang_code} secs={secs:.1f} err={err}",
+                      flush=True)
+                await api.send(chat_id, t(lang, "asr_empty" if proc.returncode == 0
+                                          else "asr_fail").format(err=err))
+                return False
+            print(f"asr chat={chat_id} lang={lang_code} secs={secs:.1f} chars={len(text)}",
+                  flush=True)
+            await api.send(chat_id, text[:4000])
+            txt_path = os.path.join(td, "text.txt")
+            with open(txt_path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            await api.send_document(chat_id, txt_path, "text.txt",
+                                    t(lang, "asr_done").format(chars=len(text),
+                                                               secs=int(secs)))
+        return True
+    except Exception as e:
+        await api.send(chat_id, t(lang, "asr_fail").format(err=str(e)[:120]))
+        return False
+    finally:
+        _chat_busy[chat_id] = False
         _jobs.release()
 
 
@@ -1492,6 +1571,14 @@ async def on_callback(api: Api, cb: dict):
         await show_panel(api, chat_id, sess,
                          t(lang, "trim_title").format(range=trim_range(lang, sess)),
                          kb_trim(lang, sess))
+    elif data == "asr":
+        await api.send(chat_id, t(lang, "asr_ask"), kb([
+            [(t(lang, "asr_hi"), "asrhi"), (t(lang, "asr_en"), "asren")]]))
+        raise FinalAnswer()
+    elif data in ("asrhi", "asren"):
+        await run_transcribe(api, chat_id, sess, st,
+                             "hi" if data == "asrhi" else "en")
+        raise FinalAnswer()
     elif data == "cx":
         ev = _cancel.get(chat_id)
         if ev is not None:
