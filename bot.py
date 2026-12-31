@@ -255,6 +255,10 @@ class Api:
 
 
 # ------------------------------------------------------------------ keyboards
+def kb_cancel(lang):
+    return [[(t(lang, "btn_cancel"), "cx")]]
+
+
 def kb(rows):
     return [[{"text": txt, "callback_data": data} for txt, data in row]
             for row in rows]
@@ -503,7 +507,7 @@ async def run_join(api: Api, chat_id, sess, st):
     _chat_busy[chat_id] = True
     progress_id = None
     try:
-        res = await api.send(chat_id, t(lang, "downloading"))
+        res = await api.send(chat_id, t(lang, "downloading"), kb_cancel(lang))
         progress_id = (res or {}).get("message_id")
         with tempfile.TemporaryDirectory() as td:
             sources = []
@@ -711,7 +715,7 @@ async def run_split(api: Api, chat_id, sess, st):
     _chat_busy[chat_id] = True
     progress_id = None
     try:
-        res = await api.send(chat_id, t(lang, "downloading"))
+        res = await api.send(chat_id, t(lang, "downloading"), kb_cancel(lang))
         progress_id = (res or {}).get("message_id")
         with tempfile.TemporaryDirectory() as td:
             src = await fetch_source(api, sess["file_id"], td)
@@ -792,13 +796,15 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
     artist = sess.get("artist") or st.get("artist") or ""
     trim = (sess.get("trim_start"), sess.get("trim_end"))
 
-    async def say(text):
+    cancel_kb = kb_cancel(lang)
+
+    async def say(text, kb=None, clear_kb=False):
         nonlocal progress_id
         try:
             if progress_id:
-                await api.edit(chat_id, progress_id, text)
+                await api.edit(chat_id, progress_id, text, kb, clear_kb=clear_kb)
             else:
-                res = await api.send(chat_id, text)
+                res = await api.send(chat_id, text, kb)
                 progress_id = (res or {}).get("message_id")
         except Exception:
             pass
@@ -819,7 +825,7 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
     try:
         steps = describe_steps(sess.get("effects") or [], sess.get("speed") or 1.0,
                                sess.get("pitch") or False, trim, fmt, bit)
-        await say(t(lang, "downloading"))
+        await say(t(lang, "downloading"), cancel_kb)
         t_dl0 = time.monotonic()
         with tempfile.TemporaryDirectory() as td:
             src = await fetch_source(api, sess["file_id"], td)
@@ -845,7 +851,6 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
             ext = "ogg" if fmt == "voice" else fmt      # every FORMATS entry maps to its own ext
             dst = os.path.join(td, "output." + ext)
             conv_text = t(lang, "converting").format(steps=steps)
-            cancel_kb = [[(t(lang, "btn_cancel"), "cx")]]
             try:
                 if progress_id:
                     await api.edit(chat_id, progress_id, conv_text, cancel_kb)
@@ -922,7 +927,7 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
                          kb_result(lang))
         return True
     except ConvertError as e:
-        await say(t(lang, "failed").format(err=str(e)))
+        await say(t(lang, "failed").format(err=str(e)), clear_kb=True)
         return False
     finally:
         _chat_busy[chat_id] = False
@@ -1088,7 +1093,7 @@ async def on_message(api: Api, msg: dict):
             await show_panel(api, chat_id, sess, panel_all(lang, sess, st),
                              kb_all(lang))
         else:
-            res = await api.send(chat_id, t(lang, "downloading"))
+            res = await api.send(chat_id, t(lang, "downloading"), kb_cancel(lang))
             pid = (res or {}).get("message_id")
             ok = await run_job(api, chat_id, sess, st, pid)
             if not ok:
@@ -1402,7 +1407,7 @@ async def on_callback(api: Api, cb: dict):
         STORE.save()
         # the job's own caption reports the real length, so no "30 second"
         # claim is made up front (a 15s source cannot become a 30s ringtone)
-        res = await api.send(chat_id, t(lang, "downloading"))
+        res = await api.send(chat_id, t(lang, "downloading"), kb_cancel(lang))
         await run_job(api, chat_id, sess, st, (res or {}).get("message_id"))
     elif data == "al":
         sess["step"] = "album"
@@ -1427,7 +1432,7 @@ async def on_callback(api: Api, cb: dict):
                          t(lang, "trim_title").format(range=trim_range(lang, sess)),
                          kb_trim(lang, sess))
     elif data == "cr":
-        res = await api.send(chat_id, t(lang, "downloading"))
+        res = await api.send(chat_id, t(lang, "downloading"), kb_cancel(lang))
         pid = (res or {}).get("message_id")
         await run_job(api, chat_id, sess, st, pid)
     elif data.startswith("set:"):
