@@ -476,3 +476,53 @@ def video_to_mp3(src_path: str, dst_path: str) -> int:
     if size == 0:
         raise ConvertError("conversion produced an empty file")
     return size
+
+
+# ------------------------------------------------------------------ video out
+VIDEO_FORMATS = ("video", "gif", "thumb")
+
+
+def compress_video(src: str, dst: str, crf: int = 28, max_height: int = 720,
+                   cancel=None) -> dict:
+    """Re-encode a video smaller (H.264/AAC) in one pass."""
+    if not has_video_stream(src):
+        raise ConvertError("this file has no video track")
+    scale = (f"scale=-2:'min({max_height},ih)'")
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", src,
+           "-vf", scale, "-c:v", "libx264", "-preset", "veryfast",
+           "-crf", str(crf), "-pix_fmt", "yuv420p", "-c:a", "aac",
+           "-b:a", "96k", "-movflags", "+faststart", dst]
+    _run_ffmpeg(cmd, cancel=cancel)
+    info = probe_summary(dst)
+    info["video"] = True
+    return info
+
+
+def video_to_gif(src: str, dst: str, start: float = 0.0, seconds: float = 6.0,
+                 width: int = 480, fps: int = 12, cancel=None) -> dict:
+    """One-pass GIF: palettegen + paletteuse through a split filter."""
+    if not has_video_stream(src):
+        raise ConvertError("this file has no video track")
+    total = probe_duration(src)
+    seconds = max(1.0, min(seconds, total - start)) if total else seconds
+    vf = (f"fps={fps},scale={width}:-2:flags=lanczos,"
+          "split[a][b];[a]palettegen[p];[b][p]paletteuse")
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+           "-ss", f"{max(0.0, start):.2f}", "-t", f"{seconds:.2f}", "-i", src,
+           "-vf", vf, "-loop", "0", dst]
+    _run_ffmpeg(cmd, cancel=cancel)
+    info = probe_summary(dst)
+    info["video"] = True
+    return info
+
+
+def video_thumbnail(src: str, dst: str, at: float = 1.0, cancel=None) -> dict:
+    """Grab one frame as a JPEG."""
+    if not has_video_stream(src):
+        raise ConvertError("this file has no video track")
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+           "-ss", f"{max(0.0, at):.2f}", "-i", src, "-frames:v", "1",
+           "-q:v", "3", dst]
+    _run_ffmpeg(cmd, cancel=cancel)
+    return {"duration": 0.0, "size": os.path.getsize(dst), "codec": "mjpeg",
+            "video": True}
