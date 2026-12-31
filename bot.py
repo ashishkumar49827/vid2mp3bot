@@ -31,6 +31,7 @@ import time
 from aiohttp import web, ClientSession, FormData, ClientTimeout
 
 import converter
+import downloader
 from converter import (MAX_DOWNLOAD_BYTES, ConvertError, convert,
                        convert_join, convert_split, describe_steps,
                        extract_cover, probe_duration)
@@ -52,6 +53,7 @@ ASR_TIMEOUT = 240          # seconds for one transcription
 DOWNLOAD_TIMEOUT = ClientTimeout(total=300)
 UPLOAD_TIMEOUT = ClientTimeout(total=300)
 DATA_DIR = os.environ.get("DATA_DIR", "/tmp/vid2mp3")
+LINK_SUPPORT = os.environ.get("LINK_SUPPORT", "1") == "1"
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 CACHE_TTL = 2 * 3600
 
@@ -1000,7 +1002,11 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
         await say(t(lang, "downloading"), cancel_kb)
         t_dl0 = time.monotonic()
         with tempfile.TemporaryDirectory() as td:
-            src = await fetch_source(api, sess["file_id"], td)
+            local = sess.get("src_path")
+            if local and os.path.exists(local):
+                src = local
+            else:
+                src = await fetch_source(api, sess["file_id"], td)
             t_dl = time.monotonic() - t_dl0
             # cover art
             cover = None
@@ -1017,6 +1023,9 @@ async def run_job(api: Api, chat_id, sess, st, progress_id=None):
                 cover = os.path.join(td, "cover.jpg")
                 if not extract_cover(src, cover, float(sess["cover_frame"])):
                     cover = None
+            elif sess.get("cover") == "auto" and sess.get("link_thumb") \
+                    and os.path.exists(sess["link_thumb"]):
+                cover = sess["link_thumb"]
             elif sess.get("cover") == "none":
                 cover = None
 
@@ -1173,6 +1182,63 @@ async def on_files(api, chat_id, st):
     await api.send(chat_id, "\n".join(lines), kb_files(lang, files))
 
 
+async def start_link(api: Api, chat_id, sess, st, url):
+    """Probe -> download -> normal session, with progress in one message."""
+    lang = st["lang"]
+    res = await api.send(chat_id, t(lang, "link_check"))
+    pid = (res or {}).get("message_id")
+    loop = asyncio.get_running_loop()
+
+    async def say(text):
+        try:
+            await api.edit(chat_id, pid, text)
+        except Exception:
+            pass
+
+    try:
+        info = await asyncio.wait_for(
+            loop.run_in_executor(None, lambda: downloader.probe(url)), timeout=120)
+    except downloader.LinkError as e:
+        await say(t(lang, "link_failed").format(err=str(e)))
+        return False
+    except Exception:
+        await say(t(lang, "link_failed").format(err="link check fail ho gaya"))
+        return False
+
+    await say(t(lang, "link_downloading").format(title=info["title"][:60]))
+    dest = os.path.join(DATA_DIR, "links", str(abs(hash(url)) % (10 ** 12)))
+    try:
+        got = await asyncio.wait_for(
+            loop.run_in_executor(None, lambda: downloader.download(url, dest)),
+            timeout=JOB_TIMEOUT)
+    except downloader.LinkError as e:
+        await say(t(lang, "link_failed").format(err=str(e)))
+        return False
+    except Exception:
+        await say(t(lang, "link_failed").format(err="download fail ho gaya"))
+        return False
+
+    sess.clear()
+    sess.update({
+        "file_id": None, "file_name": (info["title"] or "audio")[:80] + ".m4a",
+        "file_size": os.path.getsize(got["path"]),
+        "src_dur": info["duration"], "src_path": got["path"],
+        "link_thumb": got.get("thumb"),
+        "trim_start": None, "trim_end": None, "effects": [], "speed": 1.0,
+        "pitch": False, "fmt": st["fmt"], "bitrate": st["bitrate"],
+        "title": info["title"][:64], "artist": st.get("artist") or None,
+        "cover": st.get("cover") or "auto", "cover_file_id": None,
+        "auto_cover_id": None, "step": None, "msg_id": None,
+        "updated": time.time(),
+    })
+    STORE.save()
+    if st["mode"] == "edit":
+        await show_panel(api, chat_id, sess, panel_all(lang, sess, st), kb_all(lang))
+    else:
+        await run_job(api, chat_id, sess, st, pid)
+    return True
+
+
 async def on_message(api: Api, msg: dict):
     chat_id = (msg.get("chat") or {}).get("id")
     if not chat_id:
@@ -1289,6 +1355,12 @@ async def on_message(api: Api, msg: dict):
             ok = await run_job(api, chat_id, sess, st, pid)
             if not ok:
                 raise FinalAnswer()
+        raise FinalAnswer()
+
+    # ---- a link instead of a file (only when link support is on)
+    if text and step is None and LINK_SUPPORT and downloader.looks_like_url(text):
+        url = downloader.find_url(text)
+        await start_link(api, chat_id, sess, st, url)
         raise FinalAnswer()
 
     # ---- text input steps
@@ -1430,7 +1502,7 @@ async def on_callback(api: Api, cb: dict):
         raise FinalAnswer()
 
     # everything below needs a live session with a source file
-    if not sess.get("file_id"):
+    if not (sess.get("file_id") or sess.get("src_path")):
         await api.send(chat_id, t(lang, "send_file"), kb_main(lang))
         raise FinalAnswer()
 

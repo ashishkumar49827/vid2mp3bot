@@ -156,6 +156,10 @@ T = {
         "unknown": "Samajh nahi aaya. /start dabao ya file bhejo.",
         "premium_none": "Koi premium nahi — sab free hai.",
         "voice_hint": "Voice note bana diya.",
+        "link_check": "🔗 Link check kar raha hoon…",
+        "link_downloading": "⬇️ Download ho raha hai: {title}",
+        "link_failed": "Ye link se nahi ban paya — {err}.\nFile bhej do to seedha ban jayega.",
+        "link_off": "Link support abhi band hai — file bhejo.",
     },
     "en": {
         "start": ("Hi {name}! 🎵\n\nSend a video or audio file and I'll turn it "
@@ -306,6 +310,10 @@ T = {
         "unknown": "Didn't get that. Tap /start or send a file.",
         "premium_none": "No premium — everything is free.",
         "voice_hint": "Made a voice note.",
+        "link_check": "🔗 Checking the link…",
+        "link_downloading": "⬇️ Downloading: {title}",
+        "link_failed": "Couldn't use that link — {err}.\nSend the file instead and it will work.",
+        "link_off": "Link support is off — send a file.",
     },
 }
 
