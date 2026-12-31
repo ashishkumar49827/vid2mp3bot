@@ -1049,7 +1049,10 @@ async def on_message(api: Api, msg: dict):
     # ---- an image sent as a file also works as the cover photo
     if step == "cover":
         _doc = msg.get("document") or {}
-        if (_doc.get("mime_type") or "").startswith("image/"):
+        _mime = str(_doc.get("mime_type") or "")
+        _name = str(_doc.get("file_name") or "").lower()
+        print(f"cover-doc mime={_mime!r} name={_name!r}", flush=True)
+        if _mime.startswith("image/") or _name.endswith((".jpg", ".jpeg", ".png", ".webp")):
             sess["cover"] = "mine"
             sess["cover_file_id"] = _doc.get("file_id")
             sess["step"] = None
