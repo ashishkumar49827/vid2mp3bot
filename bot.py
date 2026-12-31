@@ -256,7 +256,7 @@ class Api:
 
 # ------------------------------------------------------------------ keyboards
 def kb_cancel(lang):
-    return [[(t(lang, "btn_cancel"), "cx")]]
+    return kb([[(t(lang, "btn_cancel"), "cx")]])
 
 
 def kb(rows):
