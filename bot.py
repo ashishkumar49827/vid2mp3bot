@@ -353,6 +353,9 @@ def kb_format(lang, sess):
         [(m("mp3", t(lang, "fmt_mp3")), "f:mp3"), (m("m4a", t(lang, "fmt_m4a")), "f:m4a")],
         [(m("ogg", "OGG"), "f:ogg"), (m("wav", "WAV"), "f:wav")],
         [(m("voice", t(lang, "fmt_voice")), "f:voice")],
+        [(m("video", t(lang, "fmt_video")), "f:video"),
+         (m("gif", t(lang, "fmt_gif")), "f:gif"),
+         (m("thumb", t(lang, "fmt_thumb")), "f:thumb")],
         [(mb(128), "b:128"), (mb(192), "b:192"), (mb(320), "b:320")],
         [(t(lang, "btn_create"), "cr"), (t(lang, "btn_all"), "ao")],
         [(t(lang, "btn_back"), "res")],
@@ -786,8 +789,94 @@ async def run_split(api: Api, chat_id, sess, st):
         _jobs.release()
 
 
+async def run_video_job(api: Api, chat_id, sess, st, progress_id=None):
+    """Compress a video, cut a GIF, or grab a thumbnail."""
+    lang = st["lang"]
+    fmt = sess.get("fmt")
+    ext = {"video": "mp4", "gif": "gif", "thumb": "jpg"}[fmt]
+
+    async def say(text, kb=None, clear_kb=False):
+        nonlocal progress_id
+        try:
+            if progress_id:
+                await api.edit(chat_id, progress_id, text, kb, clear_kb=clear_kb)
+            else:
+                res = await api.send(chat_id, text, kb)
+                progress_id = (res or {}).get("message_id")
+        except Exception:
+            pass
+
+    if _chat_busy.get(chat_id):
+        pending = _queue.setdefault(chat_id, [])
+        if len(pending) >= 3:
+            await api.send(chat_id, t(lang, "queue_full"))
+            return False
+        pending.append({"sess": dict(sess), "st": dict(st), "kind": "job"})
+        await api.send(chat_id, t(lang, "queued").format(n=len(pending)))
+        return False
+
+    await _jobs.acquire()
+    _chat_busy[chat_id] = True
+    _cancel[chat_id] = threading.Event()
+    t0 = time.monotonic()
+    try:
+        await say(t(lang, "downloading"), kb_cancel(lang))
+        with tempfile.TemporaryDirectory() as td:
+            t_dl0 = time.monotonic()
+            src = await fetch_source(api, sess["file_id"], td)
+            t_dl = time.monotonic() - t_dl0
+            in_size = os.path.getsize(src) if os.path.exists(src) else 0
+            dst = os.path.join(td, "out." + ext)
+            at = float(sess.get("cover_frame") or 1.0)
+            ev = _cancel.get(chat_id)
+            loop = asyncio.get_running_loop()
+            t_cv0 = time.monotonic()
+            if fmt == "video":
+                fn = lambda: converter.compress_video(src, dst, cancel=ev)
+            elif fmt == "gif":
+                fn = lambda: converter.video_to_gif(src, dst, start=at, cancel=ev)
+            else:
+                fn = lambda: converter.video_thumbnail(src, dst, at=at, cancel=ev)
+            info = await asyncio.wait_for(loop.run_in_executor(None, fn),
+                                          timeout=JOB_TIMEOUT)
+            t_cv = time.monotonic() - t_cv0
+            await say(t(lang, "uploading"), clear_kb=True)
+            out_size = info.get("size") or 0
+            name = os.path.splitext(sess.get("file_name") or "video")[0] + "." + ext
+            if fmt == "video":
+                cap = (f"Video chhota: {in_size / 1048576:.1f} MB -> "
+                       f"{out_size / 1048576:.1f} MB")
+            elif fmt == "gif":
+                cap = "GIF bana"
+            else:
+                cap = "Thumbnail"
+            t_up0 = time.monotonic()
+            await api.send_document(chat_id, dst, name, cap)
+            print(f"vjob chat={chat_id} fmt={fmt} dur={info.get('duration', 0):.1f}"
+                  f" in={in_size} out={out_size} secs={time.monotonic() - t0:.1f}"
+                  f" dl={t_dl:.1f} conv={t_cv:.1f}"
+                  f" up={time.monotonic() - t_up0:.1f}", flush=True)
+        try:
+            await api.edit(chat_id, progress_id, cap)
+        except Exception:
+            pass
+        sess["msg_id"] = None
+        await show_panel(api, chat_id, sess, result_text(lang, sess, st),
+                         kb_result(lang))
+        return True
+    except ConvertError as e:
+        await say(t(lang, "failed").format(err=str(e)), clear_kb=True)
+        return False
+    finally:
+        _chat_busy[chat_id] = False
+        _jobs.release()
+        prune_cache()
+
+
 async def run_job(api: Api, chat_id, sess, st, progress_id=None):
     """Convert the current session and send the result."""
+    if (sess.get("fmt") or st["fmt"]) in converter.VIDEO_FORMATS:
+        return await run_video_job(api, chat_id, sess, st, progress_id)
     lang = st["lang"]
     fmt = sess.get("fmt") or st["fmt"]
     bit = int(sess.get("bitrate") or st["bitrate"])
@@ -1342,7 +1431,7 @@ async def on_callback(api: Api, cb: dict):
                          kb_effects(lang, sess))
     elif data.startswith("f:"):
         fmt = data[2:]
-        if fmt in converter.FORMATS:
+        if fmt in converter.FORMATS or fmt in converter.VIDEO_FORMATS:
             sess["fmt"] = fmt
         STORE.save()
         await show_panel(api, chat_id, sess,
