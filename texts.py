@@ -115,6 +115,9 @@ T = {
         "fmt_mp3": "MP3",
         "fmt_m4a": "M4A",
         "fmt_voice": "Voice",
+        "fmt_video": "Video chhota",
+        "fmt_gif": "GIF",
+        "fmt_thumb": "Thumbnail",
         "all_title": ("⚙️ All options\n\nFile: {name}\nTrim: {trim}\n"
                       "Effects: {effects}\nSpeed: {speed}\nTitle: {title}\n"
                       "Artist: {artist}\nCover: {cover}\nFormat: {fmt} · "
@@ -254,6 +257,9 @@ T = {
         "fmt_mp3": "MP3",
         "fmt_m4a": "M4A",
         "fmt_voice": "Voice",
+        "fmt_video": "Video chhota",
+        "fmt_gif": "GIF",
+        "fmt_thumb": "Thumbnail",
         "all_title": ("⚙️ All options\n\nFile: {name}\nTrim: {trim}\n"
                       "Effects: {effects}\nSpeed: {speed}\nTitle: {title}\n"
                       "Artist: {artist}\nCover: {cover}\nFormat: {fmt} · "
