@@ -45,6 +45,7 @@ PORT = int(os.environ.get("PORT", "8080"))
 MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "2"))
 ACK_DEADLINE = 45          # answer Telegram within this many seconds
 JOB_TIMEOUT = 600          # hard cap for one conversion job
+VIDEO_MAX_MB = 6           # free Render: bigger videos are too slow to fetch
 DOWNLOAD_TIMEOUT = ClientTimeout(total=300)
 UPLOAD_TIMEOUT = ClientTimeout(total=300)
 DATA_DIR = os.environ.get("DATA_DIR", "/tmp/vid2mp3")
@@ -794,6 +795,9 @@ async def run_video_job(api: Api, chat_id, sess, st, progress_id=None):
     lang = st["lang"]
     fmt = sess.get("fmt")
     ext = {"video": "mp4", "gif": "gif", "thumb": "jpg"}[fmt]
+    if int(sess.get("file_size") or 0) > VIDEO_MAX_MB * 1024 * 1024:
+        await api.send(chat_id, t(lang, "video_too_big").format(mb=VIDEO_MAX_MB))
+        return False
 
     async def say(text, kb=None, clear_kb=False):
         nonlocal progress_id

@@ -118,6 +118,7 @@ T = {
         "fmt_video": "Video chhota",
         "fmt_gif": "GIF",
         "fmt_thumb": "Thumbnail",
+        "video_too_big": ("Bade video free server par nahi banenge. {mb} MB tak ki file bhejo, ya MP3 banao."),
         "all_title": ("⚙️ All options\n\nFile: {name}\nTrim: {trim}\n"
                       "Effects: {effects}\nSpeed: {speed}\nTitle: {title}\n"
                       "Artist: {artist}\nCover: {cover}\nFormat: {fmt} · "
@@ -260,6 +261,7 @@ T = {
         "fmt_video": "Video chhota",
         "fmt_gif": "GIF",
         "fmt_thumb": "Thumbnail",
+        "video_too_big": ("Bade video free server par nahi banenge. {mb} MB tak ki file bhejo, ya MP3 banao."),
         "all_title": ("⚙️ All options\n\nFile: {name}\nTrim: {trim}\n"
                       "Effects: {effects}\nSpeed: {speed}\nTitle: {title}\n"
                       "Artist: {artist}\nCover: {cover}\nFormat: {fmt} · "
