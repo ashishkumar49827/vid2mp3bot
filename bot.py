@@ -1046,6 +1046,22 @@ async def on_message(api: Api, msg: dict):
             await api.send(chat_id, t(lang, "send_file"))
         raise FinalAnswer()
 
+    # ---- an image sent as a file also works as the cover photo
+    if step == "cover":
+        _doc = msg.get("document") or {}
+        if (_doc.get("mime_type") or "").startswith("image/"):
+            sess["cover"] = "mine"
+            sess["cover_file_id"] = _doc.get("file_id")
+            sess["step"] = None
+            STORE.save()
+            await show_panel(api, chat_id, sess,
+                             t(lang, "title_title").format(
+                                 title=sess.get("title") or t(lang, "no_title"),
+                                 artist=sess.get("artist") or t(lang, "no_title"),
+                                 cover=cover_label(lang, sess)),
+                             kb_title(lang, sess))
+            raise FinalAnswer()
+
     # ---- a media group (3-4 files at once): batch convert
     found = extract_file(msg)
     if found and msg.get("media_group_id"):
